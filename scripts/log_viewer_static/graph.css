@@ -56,3 +56,9 @@
 .graph-raw{border-top:1px dashed var(--line);margin-top:18px;padding-top:8px}
 @media(max-width:1100px){.graph-intro,.graph-detail-header{align-items:flex-start;flex-direction:column}.graph-zoom{margin-left:0}.graph-legend small{width:100%;margin-left:0}}
 @media(max-width:700px){#view-graph{padding:20px 14px}.graph-viewport{height:480px}.graph-detail{padding:17px}.graph-relations{grid-template-columns:1fr;gap:22px}.case-tabs{padding:0 18px}.graph-controls{gap:12px}.graph-control select{max-width:200px}}
+.outcome-filter{display:flex;gap:6px;padding:12px 12px 8px}
+.outcome-filter button{border:1px solid var(--line);border-radius:6px;background:white;color:var(--ink);padding:6px 9px;font-size:12px}
+.outcome-filter button[aria-pressed="true"]{background:var(--teal-soft);border-color:#a7d3c7;color:#086863;font-weight:650}
+.case-card strong{overflow-wrap:anywhere}
+.case-description{margin-bottom:10px}
+.more-cases{margin:0 12px 12px}

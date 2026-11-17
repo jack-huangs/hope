@@ -14,8 +14,8 @@ def prepare_batch(questions_path: Path, output: Path, model, dense=None, *,
     if not modes or len(set(modes)) != len(modes) or any(m not in {"b", "c", "d"} for m in modes):
         raise ConfigurationError("Batch modes must be unique choices from b, c, d")
     questions = load_questions(questions_path)
-    if any(m in modes for m in ("c", "d")) and any(q.gold not in q.options for q in questions):
-        raise ConfigurationError("C/D preparation requires gold for every input question")
+    if any(q.gold not in q.options for q in questions):
+        raise ConfigurationError("Intervention preparation requires gold for every input question")
     output = output.resolve()
     source = Path(source_preparation).resolve() if source_preparation else output / "shared"
     if source_preparation and (source == output or output in source.parents):

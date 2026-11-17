@@ -77,7 +77,7 @@ def test_self_previous_is_real_separate_and_citable_without_hidden_metadata(tmp_
         assert own["probabilities"] == previous["probabilities"]
         assert own["opinion"] == previous["opinion"]
         assert own["citations"] == previous["citations"]
-        assert [c["text"] for c in own["claims"]] == [c["text"] for c in previous["claims"]]
+        assert [c["claim"] for c in own["claims"]] == [c["text"] for c in previous["claims"]]
         for actual, source in zip(own["claims"], previous["claims"]):
             assert actual["id"] == opaque_id(source["claim_id"])
             assert actual["citation_ids"] == source["citation_ids"]
@@ -240,3 +240,32 @@ def test_repair_preserves_original_stage_and_numeric_guardrails():
     assert "every original numeric probability exactly" in system
     assert '"C"' in system and '"new"' not in system
     assert "Do not invent IDs." in system
+
+
+@pytest.mark.parametrize("field", ["claim", "text"])
+def test_claim_statement_survives_model_reply_history_and_replay(tmp_path, field):
+    class ClaimFieldModel(MockModel):
+        def complete(self, payload):
+            assert payload["task"] != "repair"
+            response = super().complete(payload)
+            if field == "text":
+                for claim in response.content.get("claims", []):
+                    claim["text"] = claim.pop("claim")
+            return response
+
+    runner, question, evidence = setup_runner(tmp_path, ClaimFieldModel())
+    runner.run_group(question, 1, "ordinary", evidence[:1])
+    r0 = runner.load_r0("q:repeat-1:B:base:ordinary")
+    assert len(r0) == 4 and all(t.claims[0].text for t in r0)
+    runner.run_group(question, 1, "semantic", evidence[:1], r0_source=r0)
+    turns = [event for event in records(runner.event_log) if event["type"] == "turn"]
+    assert len(turns) == 42
+    for turn in turns:
+        assert turn["claims"][0]["text"] == turn["raw_response"]["claims"][0][field]
+        previous = turn["visible_payload"].get("self_previous")
+        if previous is not None:
+            assert all("claim" in c and "text" not in c for c in previous["claims"])
+    calls = records(runner.call_log)
+    assert all(call["request"]["task"] != "repair" for call in calls)
+    system = response_system({"task": "answer", "round_id": 0, "question": question.public()})
+    assert "claim, answer, citation_ids, polarity, conditions)" in system

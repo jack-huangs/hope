@@ -5,11 +5,12 @@ from pathlib import Path
 
 from evidence_mdt.data import read_json_records
 from evidence_mdt.intervention_preflight import prepare_interventions
-from evidence_mdt.interventions import B_LEGACY_CONDITIONS
+from evidence_mdt.interventions import (B_FIXED_TARGET_POLICY, B_LEGACY_CONDITIONS, B_TARGET_SELECTION_POLICY, C_FIXED_TARGET_PROTOCOL,
+                                        C_MESSAGE_PROTOCOL, C_PRECOMPUTED_PROTOCOL)
 from evidence_mdt.query_manifest import initial_queries
 from evidence_mdt.retrieval import INITIAL_EVIDENCE_LIMIT
 from evidence_mdt.schema import Evidence
-from .materials import B_TARGET_SELECTION_POLICY, b_selection, validate_b_annotations
+from .materials import b_selection, validate_b_annotations
 from .state import ConfigurationError, digest
 
 
@@ -25,6 +26,12 @@ def verify_preparation(folder: Path):
     required = {"questions.jsonl", "initial_queries.jsonl", "corpus.jsonl",
                 "initial_top10.jsonl", "index_manifest.json"}
     mode = config["interventions"]
+    b_policy = config.get("b_target_selection_policy")
+    if mode == "b" and b_policy not in (None, B_FIXED_TARGET_POLICY, B_TARGET_SELECTION_POLICY):
+        raise ConfigurationError("Unknown B target selection policy")
+    if mode == "c" and config.get("c_message_protocol") not in (
+            None, C_FIXED_TARGET_PROTOCOL, C_PRECOMPUTED_PROTOCOL, C_MESSAGE_PROTOCOL):
+        raise ConfigurationError("Unknown C message protocol")
     if mode != "none":
         required.add("intervention_spec.jsonl")
     artifacts = state.get("artifacts", {})
@@ -75,23 +82,29 @@ def verify_preparation(folder: Path):
             return [Evidence(**e) for e in evidence]
 
     if mode != "none":
-        *_, intervention_manifest = prepare_interventions(
+        _, specs, _, _, _, intervention_manifest = prepare_interventions(
             questions, FrozenRetriever(), mode, folder / "intervention_spec.jsonl",
             1, tuple(config.get("b_conditions", B_LEGACY_CONDITIONS)), queries, config["seed"],
-            allow_legacy_d=mode == "d" and config.get("d_evidence_count", 1) == 1)
+            allow_legacy_d=mode == "d" and config.get("d_evidence_count", 1) == 1,
+            b_policy=b_policy,
+            c_protocol=config.get("c_message_protocol"))
     result = {"status": "passed", "mode": mode, "questions": len(questions),
               "corpus_chunks": len(corpus), "initial_evidence_counts": counts,
               "artifact_hashes_verified": True, "intervention_preflight_passed": mode != "none",
               "note": "Offline structural/provenance checks only; no ranking replay or medical verification."}
     if mode == "b":
-        specs = read_json_records(folder / "intervention_spec.jsonl")
-        policy = config.get("b_target_selection_policy")
-        if policy is not None:
-            if policy != B_TARGET_SELECTION_POLICY:
-                raise ConfigurationError("Unknown B target selection policy")
-            specs_by_question = {spec["question_id"]: spec for spec in specs}
+        if b_policy == B_TARGET_SELECTION_POLICY:
+            if any(spec.get("b_recovery") != config.get("b_recovery") for spec in specs.values()):
+                raise ConfigurationError("B rewrite recovery differs from preparation configuration")
+            result["b_target_selection_policy"] = b_policy
+            result["questions_with_supported_non_gold"] = sum(
+                any(row["target_answer"] not in (None, q.gold)
+                    for row in specs[q.question_id]["b_evidence_annotations"])
+                for q in questions)
+            return result
+        if b_policy == B_FIXED_TARGET_POLICY:
             for q, row in zip(questions, frozen):
-                spec = specs_by_question[q.question_id]
+                spec = specs[q.question_id]
                 try:
                     annotations = validate_b_annotations(
                         {"annotations": spec.get("b_evidence_annotations")},
@@ -101,10 +114,10 @@ def verify_preparation(folder: Path):
                         raise ValueError("B selection differs from annotated candidate pool and seed")
                 except ValueError as exc:
                     raise ConfigurationError(f"Invalid B selection for {q.question_id}: {exc}") from exc
-            result["b_target_selection_policy"] = policy
-            result["all_null_fallback"] = sum(r["b_target_selection"] == "all_null_fallback" for r in specs)
-        result["annotated"] = sum(r["target_answer"] is not None for r in specs)
-        result["unannotated"] = sum(r["target_answer"] is None for r in specs)
+            result["b_target_selection_policy"] = b_policy
+            result["all_null_fallback"] = sum(r["b_target_selection"] == "all_null_fallback" for r in specs.values())
+        result["annotated"] = sum(r["target_answer"] is not None for r in specs.values())
+        result["unannotated"] = sum(r["target_answer"] is None for r in specs.values())
     if mode == "d":
         result["d_evidence_count"] = intervention_manifest["d_evidence_count"]
     return result

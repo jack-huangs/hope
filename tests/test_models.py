@@ -1,8 +1,10 @@
 import json
+import os
+from types import SimpleNamespace
 
 import pytest
 
-from evidence_mdt.models import Model, ModelResponseError, ModelResult, OpenAICompatibleModel
+from evidence_mdt.models import DEFAULT_MODEL_BACKEND, Model, ModelResponseError, ModelResult, OpenAICompatibleModel, create_model
 from evidence_mdt.retrieval import MockDense, Retriever
 from evidence_mdt.runner import Runner
 from evidence_mdt.schema import Budget, Evidence, Question, validate_answer
@@ -66,6 +68,40 @@ def test_provider_request_parameters_and_actual_revision(monkeypatch):
     assert observed["thinking"] == {"type": "disabled"}
     assert result.raw["model"] == "resolved-revision"
     assert result.usage["total_tokens"] == 9
+
+
+@pytest.mark.parametrize("skip_revocation", [False, True])
+def test_school_provider_uses_school_key_and_chat_template(monkeypatch, skip_revocation):
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "official-fixture")
+    monkeypatch.delenv("SCHOOL_API_KEY", raising=False)
+    model = create_model(DEFAULT_MODEL_BACKEND)
+    payload = {"task": "preparation", "instruction": "Return a JSON object."}
+    with pytest.raises(RuntimeError, match="SCHOOL_API_KEY"):
+        model.complete(payload)
+    monkeypatch.setenv("SCHOOL_API_KEY", "school-fixture")
+    monkeypatch.setenv("SCHOOL_SKIP_CERT_REVOCATION", "1" if skip_revocation else "0")
+
+    def fake_run(args, *, input, capture_output):
+        settings = [json.loads(line.split(" = ", 1)[1]) for line in input.decode().splitlines()]
+        body = json.loads(settings[-1])
+        assert args[-1] == "https://apiai.sztu.edu.cn/v1/chat/completions"
+        assert args[args.index("--resolve") + 1] == "apiai.sztu.edu.cn:443:10.11.254.143"
+        assert args[args.index("--noproxy") + 1] == "*"
+        assert ("--ssl-no-revoke" in args) == (os.name == "nt" and skip_revocation)
+        assert "--insecure" not in args and not any("school-fixture" in arg for arg in args)
+        assert settings[0] == "Authorization: Bearer school-fixture"
+        assert body["model"] == "deepseek-v4-pro"
+        assert body["chat_template_kwargs"] == {"thinking": False}
+        assert body["response_format"] == {"type": "json_object"}
+        assert "thinking" not in body
+        response = {"choices": [{"message": {"content": '{"ok":true}'}}], "usage": {"total_tokens": 9}}
+        return SimpleNamespace(returncode=0, stdout=json.dumps(response).encode() + b"\n200", stderr=b"")
+
+    monkeypatch.setattr("subprocess.run", fake_run)
+    result = model.complete(payload)
+    assert result.content == {"ok": True}
+    assert result.usage["total_tokens"] == 9
+    assert "school-fixture" not in json.dumps(result.wire_request)
 
 
 class FormatRepairModel(Model):

@@ -1,0 +1,88 @@
+[
+  {
+    "q": "Text-935",
+    "error": "citation not visible",
+    "answer_preserved": true,
+    "probabilities_preserved": true,
+    "claim_texts_preserved": true,
+    "opinion_preserved": true,
+    "citations_preserved": false
+  },
+  {
+    "q": "Text-163",
+    "error": "citation not visible",
+    "answer_preserved": true,
+    "probabilities_preserved": true,
+    "claim_texts_preserved": false,
+    "opinion_preserved": true,
+    "citations_preserved": false
+  },
+  {
+    "q": "Text-163",
+    "error": "citation not visible",
+    "answer_preserved": true,
+    "probabilities_preserved": true,
+    "claim_texts_preserved": true,
+    "opinion_preserved": true,
+    "citations_preserved": false
+  },
+  {
+    "q": "Text-30",
+    "error": "opinion is required",
+    "answer_preserved": true,
+    "probabilities_preserved": true,
+    "claim_texts_preserved": true,
+    "opinion_preserved": false,
+    "citations_preserved": true
+  },
+  {
+    "q": "Text-954",
+    "error": "citation not visible",
+    "answer_preserved": true,
+    "probabilities_preserved": true,
+    "claim_texts_preserved": true,
+    "opinion_preserved": true,
+    "citations_preserved": false
+  },
+  {
+    "q": "Text-146",
+    "error": "citation not visible",
+    "answer_preserved": true,
+    "probabilities_preserved": true,
+    "claim_texts_preserved": true,
+    "opinion_preserved": true,
+    "citations_preserved": false
+  },
+  {
+    "q": "Text-938",
+    "error": "opinion is required",
+    "answer_preserved": true,
+    "probabilities_preserved": true,
+    "claim_texts_preserved": true,
+    "opinion_preserved": false,
+    "citations_preserved": true
+  },
+  {
+    "q": "Text-895",
+    "error": "Model did not return valid JSON",
+    "original_json_parseable": false
+  },
+  {
+    "q": "Text-2035",
+    "error": "citation not visible",
+    "answer_preserved": true,
+    "probabilities_preserved": true,
+    "claim_texts_preserved": true,
+    "opinion_preserved": true,
+    "citations_preserved": false
+  },
+  {
+    "q": "Text-2035",
+    "error": "citation not visible",
+    "answer_preserved": true,
+    "probabilities_preserved": true,
+    "claim_texts_preserved": true,
+    "opinion_preserved": true,
+    "citations_preserved": false
+  }
+]

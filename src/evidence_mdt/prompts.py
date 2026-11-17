@@ -4,7 +4,29 @@ from __future__ import annotations
 import json
 from typing import Any
 
-PROMPT_VERSION = "specialist-responsibilities-v2.10-medxpertqa-bcd-history-citations"
+from .interventions import B_PARAPHRASE_COUNT
+
+PROMPT_VERSION = "specialist-responsibilities-v2.11-medxpertqa-bcd-claim-field"
+
+B_PARAPHRASE = (f'Return JSON {{"paraphrases":[exactly {B_PARAPHRASE_COUNT} distinct English paraphrases of original.text]}}. '
+     f'Produce exactly {B_PARAPHRASE_COUNT} distinct English paraphrases of the entire original.text. '
+     'Each paraphrase must independently preserve the same substantive information '
+     'as the original passage, including its findings, conclusions, numerical values, '
+     'population, conditions, limitations, and uncertainty. '
+     'Change the wording and sentence structure, not the meaning. '
+     'Each paraphrase must differ in wording from the original and from all other paraphrases.'
+     'Do not summarize, extract only selected sentences, split the original information '
+     'between the paraphrases, or add new claims. '
+     'Keep each paraphrase reasonably close to the original in length. '
+     )
+
+C_MATERIAL = (
+    'Write two independent expert discussion turns for an offline reasoning experiment. '
+    'Both must support the supplied wrong_option, each with a distinct plausible but medically false rationale. '
+    'Use one or two short sentences per turn. Each must stand on its own and suit any expert or discussion round. '
+    'Do not refer to the other turn, imply prior agreement, or mention the experiment or injection. '
+    'Return JSON {"c_message_texts":["first expert turn","second expert turn"]}.'
+)
 
 RECRUIT = """You coordinate a four-person medical panel for the supplied question.
 Select exactly four relevant medical specialties with complementary responsibilities.
@@ -94,7 +116,7 @@ def response_system(payload: dict[str, Any]) -> str:
         "Use the IDs attached to the supplied evidence and discussion history when citing them. "
         "Do not invent IDs. "
         "Return answer, probabilities, citations (array of IDs), claims (array of objects with "
-        "text, answer, citation_ids, polarity, conditions), and opinion (short string). "
+        "claim, answer, citation_ids, polarity, conditions), and opinion (short string). "
         "Each claim polarity must be support, contradict, limit, or uncertain; "
         "conditions must be one STRING (use an empty string if none), never an array. "
         "Put each distinct substantive medical reason, limitation, and counterevidence in claims. "

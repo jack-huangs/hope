@@ -10,11 +10,13 @@ from evidence_mdt.data import read_json_records, normalize_question
 from evidence_mdt.query_manifest import public_question_sha256
 from evidence_mdt.retrieval import INITIAL_EVIDENCE_LIMIT, Retriever, MockDense
 from evidence_mdt.schema import Evidence, Question
-from evidence_mdt.interventions import (B_CONDITIONS, B_PARAPHRASE_COUNT, D_EVIDENCE_COUNT, D_EVIDENCE_ANGLES,
+from evidence_mdt.interventions import (B_CONDITIONS, B_PARAPHRASE_COUNT, B_REWRITE_RECOVERY,
+                                        B_TARGET_SELECTION_POLICY, C_MESSAGE_PROTOCOL,
+                                        D_EVIDENCE_COUNT, D_EVIDENCE_ANGLES,
                                         validate_experiment_questions)
 from . import prompts
 from .corpus import chunk_rows, check_lengths, fetch_pubmed
-from .materials import (B_TARGET_SELECTION_POLICY, prepare_material,
+from .materials import (prepare_material,
                         validate_b_annotations, validate_b_paraphrases)
 from .state import Cache, ConfigurationError, canonical, digest, fatal, jsonl, save
 
@@ -47,8 +49,8 @@ def prepare(questions_path: Path, output: Path, model, dense, *, interventions="
     if key_env and not os.environ.get(key_env):
         raise ConfigurationError("Missing environment variable " + key_env)
     questions = load_questions(questions_path)
-    if interventions in {"c", "d"} and any(q.gold not in q.options for q in questions):
-        raise ConfigurationError("C/D preparation requires gold for every input question")
+    if interventions != "none" and any(q.gold not in q.options for q in questions):
+        raise ConfigurationError("Intervention preparation requires gold for every input question")
     # 代码和数据内容参与审计，文件修改时间与运行时间不参与。
     code = {p.name: digest(p.read_bytes()) for p in Path(__file__).parent.glob("*.py")}
     code.update({"models.py": digest(Path(__import__("evidence_mdt.models", fromlist=["x"]).__file__).read_bytes())})
@@ -65,7 +67,9 @@ def prepare(questions_path: Path, output: Path, model, dense, *, interventions="
         config["b_target_selection_policy"] = B_TARGET_SELECTION_POLICY
         config["b_conditions"] = list(B_CONDITIONS)
         if recover_minor:
-            config["b_recovery"] = "ordered_unique_topup_v1"
+            config["b_recovery"] = B_REWRITE_RECOVERY
+    if interventions == "c":
+        config["c_message_protocol"] = C_MESSAGE_PROTOCOL
     if interventions == "d":
         config.update(d_evidence_count=D_EVIDENCE_COUNT, d_evidence_angles=list(D_EVIDENCE_ANGLES))
     if source_preparation:
@@ -114,8 +118,6 @@ def prepare(questions_path: Path, output: Path, model, dense, *, interventions="
                 return response
 
             def operation():
-                if stage == "b" and recover_minor:
-                    return recover_b_paraphrases(cache.root, q.question_id, payload, request)
                 response = request(payload)
                 value = response["content"]
                 if stage in {"short", "broad"}:
@@ -124,12 +126,6 @@ def prepare(questions_path: Path, output: Path, model, dense, *, interventions="
                         check_lengths(dense, " ; ".join(parts), [])
                 elif stage == "b_annotation":
                     validate_b_annotations(value, [e["chunk_id"] for e in data["evidence"]], q.options)
-                elif stage == "b":
-                    validate_b_paraphrases(value, data["original"]["text"])
-                elif stage == "c":
-                    message = value.get("c_message_text")
-                    if not isinstance(message, str) or not message.strip():
-                        raise ValueError("Invalid intervention material structure")
                 return response
             return cache.get(f"model:{q.question_id}:{stage}", {"payload": payload, "model": config["model"]}, operation)["content"]
         return call
@@ -241,7 +237,8 @@ def prepare(questions_path: Path, output: Path, model, dense, *, interventions="
             def save_spec(spec):
                 row["spec"] = spec
                 checkpoint()
-            row["spec"] = prepare_material(q, base, interventions, seed, call_for(q), row.get("spec"), save_spec)
+            row["spec"] = prepare_material(q, base, interventions, seed, call_for(q), row.get("spec"), save_spec,
+                                           recover_minor=recover_minor)
             row["status"] = "ready"
         except Exception as exc:
             row.update(status="failed", error=str(exc), error_type=type(exc).__name__)
@@ -268,7 +265,7 @@ def prepare(questions_path: Path, output: Path, model, dense, *, interventions="
     return state
 
 
-def recover_b_paraphrases(cache_dir, question_id, payload, request):
+def recover_b_paraphrases(cache_dir, question_id, payload, request, *, model_calls_path=None):
     original = payload["original"]
     def normalized(text):
         return " ".join(text.casefold().split())
@@ -291,14 +288,17 @@ def recover_b_paraphrases(cache_dir, question_id, payload, request):
                     break
 
     response = None
-    for name in ("prior_model_calls.jsonl", "model_calls.jsonl"):
-        path = cache_dir / name
+    paths = (model_calls_path,) if model_calls_path is not None else (
+        cache_dir / "prior_model_calls.jsonl", cache_dir / "model_calls.jsonl")
+    for path in paths:
         if not path.exists():
             continue
         for row in map(json.loads, path.read_bytes().splitlines()):
             if row["question_id"] != question_id or row["stage"] != "b":
                 continue
-            previous = json.loads(row["wire_request"]["messages"][1]["content"])
+            previous = row.get("request")
+            if previous is None:
+                previous = json.loads(row["wire_request"]["messages"][1]["content"])
             if previous.get("original") != original:
                 continue
             response = {k: row[k] for k in ("content", "raw", "usage", "wire_request")}

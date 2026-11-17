@@ -85,13 +85,52 @@ class LogStore:
         self.lock = threading.RLock()
 
     def batch_path(self, name: str) -> Path:
-        # 仅接受runs的直接子目录，不提供通用文件读取接口。
-        if not name or name in {".", ".."} or "/" in name or "\\" in name:
+        # 除旧批次外，仅允许新调度器的 questions/qNNNN 固定布局。
+        parts = name.split("/")
+        if (not name or any(p in {"", ".", ".."} for p in parts) or "\\" in name
+                or (len(parts) != 1 and not (len(parts) == 3 and parts[1] == "questions"
+                                                         and re.fullmatch(r"q\d+", parts[2])))):
             raise ValueError("无效的实验批次")
         target = (self.root / name).resolve()
-        if target.parent != self.root or not target.is_dir():
+        if self.root not in target.parents or not target.is_dir():
             raise ValueError("实验批次不存在")
         return target
+
+    def question_sources(self, folder: Path) -> list[Path]:
+        parent = folder / "questions"
+        if not parent.is_dir():
+            return []
+        return sorted(p for p in parent.iterdir() if re.fullmatch(r"q\d+", p.name)
+                      and p.is_dir() and self.root in p.resolve().parents
+                      and self.log_path(p) is not None)
+
+    def aggregate_index(self, name: str, sources: list[Path]) -> BatchIndex:
+        signature = ()
+        for folder in sources:
+            for filename in ("calls.jsonl", "results.jsonl", "failures.jsonl"):
+                path = folder / filename
+                stat = path.stat() if path.is_file() else None
+                signature += (stat.st_mtime_ns, stat.st_size) if stat else (0, 0)
+        with self.lock:
+            if name in self.cache and self.cache[name].signature == signature:
+                return self.cache[name]
+            entries, cases, warnings = [], {}, []
+            for folder in sources:
+                source = folder.relative_to(self.root).as_posix()
+                child = self.index(source)
+                # Keep links stable while other question workers append calls.
+                question_number = int(folder.name[1:])
+                for entry in child.entries:
+                    line = entry["line"]
+                    call_id = (question_number + line) * (question_number + line + 1) // 2 + line
+                    entries.append({**entry, "line": call_id,
+                                    "source_batch": source, "source_line": entry["line"]})
+                cases.update({rid: {**case, "batch": name, "source_batch": source}
+                              for rid, case in child.cases.items()})
+                warnings.extend(f"{folder.name}：{w}" for w in child.warnings)
+            result = BatchIndex(signature, entries, cases, warnings)
+            self.cache[name] = result
+            return result
 
     @staticmethod
     def log_path(folder: Path) -> Path | None:
@@ -116,15 +155,21 @@ class LogStore:
             if not folder.is_dir() or folder.resolve().parent != self.root:
                 continue
             path = self.log_path(folder)
-            if path:
-                stat = path.stat()
+            sources = self.question_sources(folder)
+            if path or sources:
+                paths = [self.log_path(s) for s in sources] if sources else [path]
                 found.append({"id": folder.name, "name": folder.name,
-                              "modified": stat.st_mtime, "bytes": stat.st_size,
-                              "log_file": path.name})
+                              "modified": max(p.stat().st_mtime for p in paths),
+                              "bytes": sum(p.stat().st_size for p in paths),
+                              "log_file": "questions/*/calls.jsonl" if sources else path.name,
+                              "question_sources": len(sources)})
         return sorted(found, key=lambda b: b["modified"], reverse=True)
 
     def index(self, name: str) -> BatchIndex:
         folder = self.batch_path(name)
+        sources = self.question_sources(folder)
+        if sources:
+            return self.aggregate_index(name, sources)
         path = self.log_path(folder)
         if path is None:
             raise ValueError("此批次没有模型调用日志")
@@ -218,7 +263,8 @@ class LogStore:
                     _, rid, _ = identity(row)
                     if rid in cases:
                         cases[rid].update(status="complete", answer=row.get("answer"),
-                                          gold=row.get("gold"), dataset=row.get("dataset", ""))
+                                          gold=row.get("gold"), dataset=row.get("dataset", ""),
+                                          variant=row.get("variant"), model_revision=row.get("model_revision"))
             for case in cases.values():
                 case["shared_calls"] = sum(e["shared"] and e["question_id"] == case["question_id"]
                                            and str(e["repeat_id"]) == str(case["repeat_id"]) for e in entries)
@@ -226,7 +272,10 @@ class LogStore:
             self.cache[name] = index
             return index
 
-    def search(self, query: str = "", batch: str = "all") -> dict:
+    def search(self, query: str = "", batch: str = "all", outcome: str = "all",
+               offset: int = 0) -> dict:
+        if outcome not in {"all", "correct", "incorrect"} or offset < 0:
+            raise ValueError("无效的结果筛选或分页参数")
         names = [b["id"] for b in self.batches()] if batch == "all" else [batch]
         result = []
         warnings = []
@@ -235,18 +284,29 @@ class LogStore:
             idx = self.index(name)
             warnings.extend(f"{name}：{w}" for w in idx.warnings)
             for case in idx.cases.values():
+                answer, gold = case["answer"], case["gold"]
+                graded = (case["status"] == "complete" and isinstance(answer, str)
+                          and bool(answer.strip()) and isinstance(gold, str) and bool(gold.strip()))
+                actual = ("correct" if answer == gold else "incorrect") if graded else None
+                if outcome != "all" and outcome != actual:
+                    continue
+                display_id = re.sub(r":repeat-[^:]+(?=:|$)", "", case["run_id"], count=1).lower()
                 if (not query or query == case["question_id"].lower()
                         or (not query.isdecimal() and (query in case["run_id"].lower()
+                            or query in display_id
                             or query in case["stem"].lower() or query in case["dataset"].lower()))):
-                    result.append(case)
-        return {"cases": result[:400], "total": len(result), "warnings": warnings[:20],
-                "limited": len(result) > 400}
+                    result.append({**case, "outcome": actual})
+        page = result[offset:offset + 400]
+        return {"cases": page, "total": len(result), "warnings": warnings[:20],
+                "limited": offset + len(page) < len(result)}
 
     def call(self, name: str, line: int) -> dict:
         idx = self.index(name)
         entry = next((e for e in idx.entries if e["line"] == line), None)
         if entry is None:
             raise ValueError("找不到该次调用")
+        if entry.get("source_batch"):
+            return self.call(entry["source_batch"], entry["source_line"])
         path = self.log_path(self.batch_path(name))
         with path.open("rb") as f:
             f.seek(entry["offset"])
@@ -266,17 +326,24 @@ class LogStore:
         original = payload.get("original_request") or payload
         question = original.get("question") or {}
         # 直接问答脚本未单独存题目；实际消息中仍完整保存了题干与选项。
-        folder = self.batch_path(name)
+        folder = self.batch_path(meta.get("source_batch", name))
         results = [r for r in small_jsonl(folder / "results.jsonl") if identity(r)[1] == run_id]
         failures = [r for r in small_jsonl(folder / "failures.jsonl") if identity(r)[1] == run_id]
+        events = [r for r in small_jsonl(folder / "events.jsonl") if r.get("run_id") == run_id]
+        injections = {(r.get("attempt_id"), r.get("turn_id")): r for r in events
+                      if r.get("type") == "injection" and r.get("insertion_point") == "speaker_turn"}
+        scripted = [{**r, "injection": injections[(r.get("attempt_id"), r.get("turn_id"))]}
+                    for r in events if r.get("type") == "turn"
+                    and (r.get("attempt_id"), r.get("turn_id")) in injections]
         has_unknown_attempt = any(not e["attempt_id"] for e in selected if not e["shared"])
         return {"meta": meta, "question": question, "calls": selected,
                 "results": redact(results), "failures": redact(failures), "warnings": idx.warnings,
+                "scripted_turns": redact(scripted),
                 "attempt_note": ("该批calls未记录attempt_id；以下保留同一run_id的全部调用顺序，不强行归入某次重试。"
                                  if has_unknown_attempt else "调用按原始日志顺序展示，并保留各自的attempt_id。"),
                 "totals": {"calls": len(selected), "shared_calls": sum(e["shared"] for e in selected),
                            "tokens": sum((e["usage"].get("total_tokens") or 0) for e in selected)},
-                "source": f"runs/{name}/{self.log_path(folder).name}"}
+                "source": f"runs/{folder.relative_to(self.root).as_posix()}/{self.log_path(folder).name}"}
 
     def graph(self, name: str, run_id: str, attempt: str = "") -> dict:
         # Graph building is deliberately separate from experiment code and never invokes a model.
@@ -285,13 +352,14 @@ class LogStore:
         except ModuleNotFoundError:
             from scripts.log_viewer_graph import build_graph
         case = self.case(name, run_id)
-        path = self.batch_path(name) / "events.jsonl"
+        source_name = case["meta"].get("source_batch", name)
+        path = self.batch_path(source_name) / "events.jsonl"
         rows, warnings = [], []
         if path.is_file():
             stat = path.stat()
             signature = (stat.st_mtime_ns, stat.st_size)
             with self.lock:
-                cached = self.event_cache.get(name)
+                cached = self.event_cache.get(source_name)
                 if cached is None or cached[0] != signature:
                     entries: dict[str, list[dict]] = {}
                     notes = []
@@ -313,7 +381,7 @@ class LogStore:
                             rid = str(row.get("run_id", ""))
                             entries.setdefault(rid, []).append({"offset": offset, "length": len(raw), "line": line})
                     cached = (signature, entries, notes)
-                    self.event_cache[name] = cached
+                    self.event_cache[source_name] = cached
                 warnings = cached[2][:20]
                 with path.open("rb") as f:
                     for entry in cached[1].get(run_id, []):
@@ -347,7 +415,8 @@ def make_handler(store: LogStore):
                 if parsed.path == "/api/batches":
                     data = {"batches": store.batches()}
                 elif parsed.path == "/api/search":
-                    data = store.search(arg("q"), arg("batch", "all"))
+                    data = store.search(arg("q"), arg("batch", "all"), arg("outcome", "all"),
+                                        int(arg("offset", "0")))
                 elif parsed.path == "/api/case":
                     data = store.case(arg("batch"), arg("run_id"))
                 elif parsed.path == "/api/call":

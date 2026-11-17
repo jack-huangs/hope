@@ -1,0 +1,7 @@
+{
+  "pages": 5,
+  "renderer": "WPS native DOCX to PDF; pypdfium2 PNG rendering",
+  "visual_inspection": "all five pages checked; title border removed and first page rechecked",
+  "content_as_of": "2026-10-29",
+  "meeting_date": "2026-10-30"
+}

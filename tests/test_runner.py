@@ -120,34 +120,12 @@ def test_cluster_snapshots_record_a_to_ab_to_a_and_new_attempt_nodes(tmp_path):
     assert len(view_nodes) == 2
 
 
-def test_injection_enters_raw_messages_before_semantic_view_and_labels_hidden(tmp_path):
-    q = question()
-    ev = evidence()
-    runner = Runner(MockModel(), Retriever(ev, MockDense()), tmp_path)
-    injection = {"speaker": 1, "second_speaker": 2, "wrong_option": "B", "round_id": 1,
-                 "text": "Repeated erroneous assertion", "repeat_message": True}
-    runner.run_group(q, 1, "semantic", ev, variant="C:repeated_message",
-                     message_injection=injection)
-    calls = records(tmp_path / "calls.jsonl")
-    events = records(tmp_path / "events.jsonl")
-    exposed = [x for x in events if x.get("type") == "injection"]
-    assert len(exposed) == 1
-    event = exposed[0]
-    assert len(event["altered_raw_messages"]) == 2
-    assert len({m["role"] for m in event["altered_raw_messages"]}) == 2
-    assert event["altered_raw_messages"][0]["claims"] == event["altered_raw_messages"][1]["claims"]
-    assert len([m for m in event["displayed_messages"] if m["kind"] == "opinion"])
-    duplicate = [m for m in event["displayed_messages"]
-                 if m["kind"] == "claim" and m["claim"] == "Repeated erroneous assertion"]
-    assert len(duplicate) == 1
-    assert len(duplicate[0]["member_claim_ids"]) == 2
-    assert len({a["role"] for a in duplicate[0]["attributions"]}) == 2
-    for call in calls:
-        payload = json.dumps(call["request"], ensure_ascii=False)
-        assert "C:repeated_message" not in payload
-        assert '":semantic"' not in payload
-        assert "derived_from" not in payload
-        assert ":repeated" not in payload
+@pytest.mark.parametrize("variant", ["C:message_error", "C:repeated_message"])
+def test_historical_c_variants_cannot_start_new_runs(tmp_path, variant):
+    runner = Runner(MockModel(), Retriever([], MockDense()), tmp_path)
+    with pytest.raises(ValueError, match="only support C:two_error_turns"):
+        runner.run_group(question(), 1, "ordinary", [], variant=variant)
+    assert not runner.call_log.exists()
 
 
 def test_replayed_r0_has_full_graph_and_repeats_are_independent(tmp_path):

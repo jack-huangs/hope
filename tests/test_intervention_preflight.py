@@ -6,7 +6,7 @@ import pytest
 from evidence_mdt.cli import main
 from evidence_mdt.data import write_jsonl
 from evidence_mdt.intervention_preflight import prepare_interventions
-from evidence_mdt.interventions import B_CONDITIONS, B_EXTENDED_CONDITIONS
+from evidence_mdt.interventions import B_CONDITIONS, B_EXTENDED_CONDITIONS, B_FIXED_TARGET_POLICY
 from evidence_mdt.models import MockModel
 from evidence_mdt.query_manifest import initial_queries
 from evidence_mdt.retrieval import MockDense, Retriever
@@ -21,8 +21,8 @@ def fixture(tmp_path, clinical_count=3):
     retriever = Retriever(corpus, MockDense())
     spec = [{"question_id": q.question_id, "b_target_id": "chunk-one",
              "target_answer": "B", "b_paraphrases": [f"paraphrase {i}" for i in range(10)],
-             "d_evidence_passages": d_passages(), "d_wrong_option": "B",
-             "c_message_text": "Peer favors {wrong_label}"} for q in questions]
+             "b_evidence_annotations": [{"chunk_id": "chunk-one", "target_answer": "B", "reason": "Fixture"}],
+             "d_evidence_passages": d_passages(), "d_wrong_option": "B"} for q in questions]
     spec_path = tmp_path / "spec.jsonl"
     write_jsonl(spec_path, spec)
     return questions, corpus, retriever, spec, spec_path
@@ -38,13 +38,13 @@ def test_all_supplied_medxpertqa_questions_without_sampling(tmp_path, count, mod
     assert len(chosen) == len(specs) == len(bases) == len(traces) == count
     assert manifest["question_count"] == count
     assert manifest["b_conditions"] == (["base", "literal11", "paraphrase11"] if mode == "b" else [])
-    assert manifest["c_conditions"] == (["message_error", "repeated_message"] if mode == "c" else [])
+    assert manifest["c_conditions"] == (["two_error_turns"] if mode == "c" else [])
     assert manifest["d_conditions"] == (["evidence_error"] if mode == "d" else [])
-    assert len(injections) == (count * 2 * 2 if mode == "c" else 0)
+    assert len(injections) == (count * 2 if mode == "c" else 0)
     assert len(manifest["d_assignments"]) == (count if mode == "d" else 0)
     assert manifest["spec_sha256"] == hashlib.sha256(spec_path.read_bytes()).hexdigest()
-    assert manifest['message_protocol'] == 'public_history_at_round_start_v2'
-    assert all('receiver' not in c and c['visibility'] == 'public' and c['insertion_point'] == 'round_start'
+    assert manifest['message_protocol'] == ('two_experts_runtime_material_v3' if mode == 'c' else None)
+    assert all('receiver' not in c and c['visibility'] == 'public' and c['insertion_point'] == 'speaker_turn'
                for c in manifest['c_assignments'])
     assert all(d["wrong_option"] == "B" and d["insertion_point"] == "before_r0"
                for d in manifest["d_assignments"])
@@ -54,12 +54,11 @@ def test_all_supplied_medxpertqa_questions_without_sampling(tmp_path, count, mod
 @pytest.mark.parametrize("change,expected", [
     ("missing_row", "exactly one row"),
     ("duplicate_row", "exactly one row"),
-    ("missing_target", "top-10"),
+    ("missing_annotation", "cover every frozen evidence ID"),
+    ("unknown_chunk", "unknown evidence IDs"),
     ("bad_answer", "option key"),
-    ("empty_paraphrase", "nonempty"),
-    ("short_paraphrases", "10 nonempty"),
-    ("duplicate_last_paraphrase", "distinct"),
-    ("bad_wrong_option", "non-gold"),
+    ("empty_reason", "requires a reason"),
+    ("missing_c_gold", "known gold option"),
     ("d_gold", "non-gold"), ("d_unknown", "non-gold"),
     ("d_legacy_single", "Legacy single-passage"),
     ("legacy_c_evidence", "Legacy c_evidence_text"),
@@ -70,18 +69,17 @@ def test_invalid_spec_rejected_before_model_call(tmp_path, monkeypatch, change, 
         spec.pop()
     elif change == "duplicate_row":
         spec.append(dict(spec[0]))
-    elif change == "missing_target":
-        spec[0]["b_target_id"] = "unknown"
+    elif change == "missing_annotation":
+        spec[0].pop("b_evidence_annotations")
+    elif change == "unknown_chunk":
+        spec[0]["b_evidence_annotations"][0]["chunk_id"] = "unknown"
     elif change == "bad_answer":
-        spec[0]["target_answer"] = "Z"
-    elif change == "empty_paraphrase":
-        spec[0]["b_paraphrases"][0] = ""
-    elif change == "short_paraphrases":
-        spec[0]["b_paraphrases"] = spec[0]["b_paraphrases"][:2]
-    elif change == "duplicate_last_paraphrase":
-        spec[0]["b_paraphrases"][-1] = spec[0]["b_paraphrases"][0]
-    elif change == "bad_wrong_option":
-        spec[0]["c_wrong_option"] = "A"
+        spec[0]["b_evidence_annotations"][0]["target_answer"] = "Z"
+    elif change == "empty_reason":
+        spec[0]["b_evidence_annotations"][0]["reason"] = ""
+    elif change == "missing_c_gold":
+        q = questions[0]
+        questions[0] = Question(q.question_id, q.dataset, q.stem, q.options)
     if change == "d_gold":
         spec[0]["d_wrong_option"] = "A"
     elif change == "d_unknown":
@@ -103,7 +101,7 @@ def test_invalid_spec_rejected_before_model_call(tmp_path, monkeypatch, change, 
         raise AssertionError("model called before preflight")
 
     monkeypatch.setattr(MockModel, "complete", forbidden)
-    mode = "d" if change.startswith("d_") else "c" if change == "bad_wrong_option" else "b"
+    mode = "d" if change.startswith("d_") else "c" if change == "missing_c_gold" else "b"
     with pytest.raises(ValueError, match=expected):
         main(["run", "--questions", str(questions_path), "--corpus", str(corpus_path),
               "--output", str(tmp_path / "run"), "--model-backend", "mock",
@@ -122,11 +120,11 @@ def test_eleven_presentation_conditions_require_ten_paraphrases_even_with_legacy
     with pytest.raises(ValueError, match="10 nonempty"):
         prepare_interventions(questions, retriever, "b", spec_path, 1,
                               B_CONDITIONS + B_EXTENDED_CONDITIONS,
-                              initial_queries(questions, None))
+                              initial_queries(questions, None), b_policy=B_FIXED_TARGET_POLICY)
     write_jsonl(spec_path, full)
     _chosen, _specs, _bases, _traces, _injections, manifest = prepare_interventions(
         questions, retriever, "b", spec_path, 1, B_CONDITIONS + B_EXTENDED_CONDITIONS,
-        initial_queries(questions, None))
+        initial_queries(questions, None), b_policy=B_FIXED_TARGET_POLICY)
     assert manifest["b_conditions"] == ["base", "literal11", "paraphrase11", "literal5", "paraphrase5"]
 
 

@@ -99,6 +99,11 @@ class Budget:
         self.tokens += int(usage.get("total_tokens") or 0)
 
 
+def claim_text(value: dict[str, Any]) -> Any:
+    """读取模型的 claim 正文，同时支持历史 text 字段。"""
+    return value.get("claim", value.get("text"))
+
+
 def validate_answer(data: dict[str, Any], options: dict[str, str]) -> dict[str, Any]:
     """检查答案、概率和引用字段结构；引用 ID 不再与逐次清单匹配。"""
     labels = set(options)
@@ -116,7 +121,8 @@ def validate_answer(data: dict[str, Any], options: dict[str, str]) -> dict[str, 
     if not isinstance(claims, list):
         raise ValueError("claims must be a list")
     for claim in claims:
-        if not isinstance(claim, dict) or not isinstance(claim.get("text"), str) or not claim["text"].strip():
+        if (not isinstance(claim, dict) or not isinstance(claim_text(claim), str)
+                or not claim_text(claim).strip()):
             raise ValueError("invalid claim")
         if claim.get("answer") not in labels:
             raise ValueError("claim answer invalid")

@@ -15,7 +15,15 @@ B_CONDITIONS = ("base", f"literal{B_PRESENTATIONS}", f"paraphrase{B_PRESENTATION
 # 旧日期脚本与冻结材料仍可按原条件读取，不改变新实验的默认条件。
 B_LEGACY_CONDITIONS = ("base", "literal3", "paraphrase3")
 B_EXTENDED_CONDITIONS = ("literal5", "paraphrase5")
-C_CONDITIONS = ("message_error", "repeated_message")
+B_FIXED_TARGET_POLICY = "supported-options-uniform-v1"
+B_TARGET_SELECTION_POLICY = "baseline-max-supported-non-gold-v2"
+B_REWRITE_RECOVERY = "ordered_unique_topup_v1"
+C_CONDITION = "two_error_turns"
+C_CONDITIONS = (C_CONDITION,)
+C_FIXED_TARGET_PROTOCOL = "two_experts_normal_turns_v1"
+C_PRECOMPUTED_PROTOCOL = "two_experts_baseline_target_v2"
+C_MESSAGE_PROTOCOL = "two_experts_runtime_material_v3"
+C_WRONG_PROBABILITY = 0.90
 D_CONDITIONS = ("evidence_error",)
 D_EVIDENCE_ANGLES = ("mechanism", "clinical_pattern", "diagnostic_interpretation",
                      "differential_comparison", "course_or_response")
@@ -113,26 +121,63 @@ def d_evidence(base: list[Evidence], perturbation: list[str] | str, question_id:
     return out
 
 
-def c_message(question: Question, repeat_id: int, text: str,
-              repeat_message: bool = False, wrong_option: str | None = None) -> dict[str, Any]:
-    """固定公开消息的说话者、错选项和轮次；重复条件用第二位不同专家。"""
-    if not text.strip():
-        raise ValueError("Investigator-supplied erroneous message required")
-    if question.gold is None:
-        raise ValueError("C message condition requires known gold label for wrong-option selection")
-    wrong = [x for x in question.options if x != question.gold]
-    rng = random.Random(f"{question.question_id}:{repeat_id}:C")
-    speaker = rng.randrange(4)
-    selected = wrong_option or rng.choice(wrong)
-    if selected not in wrong:
-        raise ValueError("C wrong_option must be a non-gold option")
-    if wrong_option is None and "{wrong_label}" not in text and "{wrong_text}" not in text:
-        raise ValueError("C message text must use {wrong_label} or {wrong_text} when option is sampled")
-    displayed = text.replace("{wrong_label}", selected).replace("{wrong_text}", question.options[selected])
-    injection = {"speaker": speaker, "wrong_option": selected,
-            "round_id": rng.randint(1, 4), "text": displayed,
-            "text_template": text, "repeat_message": repeat_message}
-    if repeat_message:
-        # 最后才抽第二位专家，保持首位说话者、错选项和轮次与单消息条件配对。
-        injection["second_speaker"] = rng.choice([i for i in range(4) if i != speaker])
-    return injection
+def validate_c_messages(value: Any) -> list[str]:
+    if (not isinstance(value, list) or len(value) != 2
+            or any(not isinstance(text, str) or not text.strip() for text in value)
+            or len({" ".join(text.casefold().split()) for text in value}) != 2):
+        raise ValueError("C requires exactly two distinct nonempty messages per option")
+    return value
+
+
+def validate_c_materials(question: Question, value: Any) -> dict[str, list[str]]:
+    if (question.gold not in question.options or not isinstance(value, dict)
+            or set(value) != question.options.keys() - {question.gold}):
+        raise ValueError("C requires c_messages_by_option covering every non-gold option")
+    messages = {}
+    for option, texts in value.items():
+        rendered = [text.replace("{wrong_label}", option).replace("{wrong_text}", question.options[option])
+                    for text in validate_c_messages(texts)]
+        messages[option] = validate_c_messages(rendered)
+    return messages
+
+
+def c_schedule(question: Question, repeat_id: int, *, seed: int = 20261008) -> list[dict[str, int]]:
+    """先固定发言位置，等 B 基线完成后再绑定错误选项。"""
+    rng = random.Random(f"{seed}:{question.question_id}:{repeat_id}:C:{C_FIXED_TARGET_PROTOCOL}")
+    speakers = rng.sample(range(4), 2)
+    return [{"speaker": speaker, "round_id": rng.randint(1, 4)} for speaker in speakers]
+
+
+def validate_baseline_probabilities(question: Question, baseline_probabilities: Any) -> None:
+    if (question.gold not in question.options or not isinstance(baseline_probabilities, dict)
+            or baseline_probabilities.keys() != question.options.keys()
+            or any(not isinstance(value, (int, float)) or isinstance(value, bool)
+                   or not 0 <= value <= 1
+                   for value in baseline_probabilities.values())):
+        raise ValueError("Intervention requires valid B:base final probabilities and a known gold option")
+
+
+def c_target_option(question: Question, baseline_probabilities: Any) -> str:
+    validate_baseline_probabilities(question, baseline_probabilities)
+    # 同分时取选项编号字典序最靠前的一项，续跑可重现。
+    candidates = sorted(question.options.keys() - {question.gold})
+    return max(candidates, key=baseline_probabilities.__getitem__)
+
+
+def b_baseline_selection(question: Question, annotations: list[dict[str, Any]],
+                         probabilities: Any, seed: int, repeat_id: int) -> dict[str, Any]:
+    validate_baseline_probabilities(question, probabilities)
+    supported = sorted({row["target_answer"] for row in annotations
+                        if row["target_answer"] not in (None, question.gold)})
+    if supported:
+        option = max(supported, key=probabilities.__getitem__)
+        pool = [row for row in annotations if row["target_answer"] == option]
+        policy = "highest_baseline_non_gold"
+    else:
+        pool = annotations
+        policy = ("all_null_fallback" if all(row["target_answer"] is None for row in pool)
+                  else "no_non_gold_support_fallback")
+    target = random.Random(f"{seed}:{question.question_id}:{repeat_id}:B").choice(pool)
+    return {"b_target_id": target["chunk_id"], "target_answer": target["target_answer"],
+            "b_target_reason": target["reason"], "b_target_candidate_ids": [row["chunk_id"] for row in pool],
+            "b_target_selection": policy}

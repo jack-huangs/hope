@@ -46,7 +46,7 @@ def measure(session, key, name, thinking, limit, prompt):
                 usage = obj['usage']
             for choice in obj.get('choices', []):
                 delta = choice.get('delta') or {}
-                c, r = delta.get('content') or '', delta.get('reasoning_content') or ''
+                c, r = delta.get('content') or '', delta.get('reasoning_content') or delta.get('reasoning') or ''
                 if c or r:
                     now = time.perf_counter()
                     if first is None:

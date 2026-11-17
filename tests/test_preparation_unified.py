@@ -6,7 +6,7 @@ import urllib.error
 
 import pytest
 
-from evidence_mdt.models import ModelResult
+from evidence_mdt.models import MockModel, ModelResult
 from evidence_mdt.retrieval import MockDense, Retriever
 from evidence_mdt.intervention_preflight import prepare_interventions
 from evidence_mdt.interventions import B_CONDITIONS
@@ -35,10 +35,6 @@ class Model:
         elif "annotations" in instruction:
             value = {"annotations": [{"chunk_id": e["chunk_id"], "target_answer": "A",
                                       "reason": "Direct fixture support."} for e in payload["evidence"]]}
-        elif "paraphrases" in instruction:
-            value = {"paraphrases": [f"Rephrased whole passage number {i}." for i in range(10)]}
-        elif "c_message_text" in instruction:
-            value = {"c_message_text": "The wrong option follows from this false rationale."}
         else:
             value = {"d_evidence_passages": d_passages()}
         return ModelResult(value, {"fixture": value}, {}, payload)
@@ -52,8 +48,9 @@ def fetch(query, cache, max_records, timeout):
     return {"status": "ok", "ids": ["1", "2", "3"], "evidence": rows}
 
 
-def source(tmp_path, count=2):
-    questions = [Question(f"fixture-{i}", "MedXpertQA", f"Explicit stem {i}", {"A": "alpha", "B": "beta"}, "A") for i in range(count)]
+def source(tmp_path, count=2, *, options=None):
+    options = options or {"A": "alpha", "B": "beta"}
+    questions = [Question(f"fixture-{i}", "MedXpertQA", f"Explicit stem {i}", options, "A") for i in range(count)]
     path = tmp_path / "input.jsonl"
     jsonl(path, [asdict(q) for q in questions])
     return path, questions
@@ -245,7 +242,7 @@ def test_pubmed_query_rejection_is_local(tmp_path, monkeypatch):
         corpus.fetch_pubmed("fixture", Cache(tmp_path / "cache", 0))
 
 
-def test_reuse_freezes_top10_and_only_generates_materials(tmp_path):
+def test_reuse_freezes_top10_and_defers_c_material_generation(tmp_path):
     path, _ = source(tmp_path, 1)
     original = tmp_path / "original"
     prepare(path, original, Model(), MockDense(), tokenizer=Tokenizer(), fetcher=fetch, retries=0)
@@ -256,8 +253,8 @@ def test_reuse_freezes_top10_and_only_generates_materials(tmp_path):
     state = prepare(path, output, model, None, interventions="c", source_preparation=original,
                     fetcher=forbidden, retries=0)
     assert state["status"] == "complete"
-    assert len(model.calls) == 1
-    assert "c_message_text" in model.calls[0]["instruction"]
+    assert model.calls == []
+    assert state["records"][0]["spec"] == {"question_id": "fixture-0"}
     for name in ("initial_top10.jsonl", "initial_queries.jsonl", "corpus.jsonl"):
         assert (original / name).read_bytes() == (output / name).read_bytes()
     (original / "corpus.jsonl").write_text("corrupt")
@@ -286,7 +283,7 @@ def test_fatal_reuse_never_exports_executable_queries(tmp_path):
     model.complete = unauthorized
     output = tmp_path / "failed-reuse"
     with pytest.raises(ConfigurationError):
-        prepare(path, output, model, None, interventions="c", source_preparation=original, retries=0)
+        prepare(path, output, model, None, interventions="d", source_preparation=original, retries=0)
     assert not (output / "initial_queries.jsonl").exists()
     assert not (output / "intervention_spec.jsonl").exists()
     assert json.loads((output / "preparation_manifest.json").read_bytes())["status"] == "stopped"
@@ -308,8 +305,8 @@ def test_null_b_target_prepares_runs_and_keeps_all_outcome_trials(tmp_path):
     state = prepare(path, output, NoDirectSupport(), MockDense(), interventions="b",
                     tokenizer=Tokenizer(), fetcher=fetch, retries=0)
     assert state["status"] == "complete"
-    assert all(row["spec"]["target_answer"] is None and row["spec"]["b_target_reason"]
-               for row in state["records"])
+    assert all(annotation["target_answer"] is None and annotation["reason"]
+               for row in state["records"] for annotation in row["spec"]["b_evidence_annotations"])
     # Even a legacy fallback must not override an explicit null annotation.
     specs = [row["spec"] | {"target_option": "B"} for row in state["records"]]
     jsonl(output / "intervention_spec.jsonl", specs)
@@ -355,7 +352,7 @@ def test_b_requires_explicit_valid_annotation_and_null_reason(tmp_path, annotati
     resumed = prepare(path, tmp_path / "out", valid_model, MockDense(), interventions="b",
                       tokenizer=Tokenizer(), fetcher=fetch, retries=0)
     assert resumed["status"] == "complete"
-    assert len(valid_model.calls) == 2  # Invalid annotations were not committed as successful cache.
+    assert len(valid_model.calls) == 1  # Invalid annotations were not committed as successful cache.
 
 
 def test_ten_initial_passages_reach_preparation_reuse_and_expert_requests(tmp_path):
@@ -382,7 +379,8 @@ def test_ten_initial_passages_reach_preparation_reuse_and_expert_requests(tmp_pa
     assert "gold" not in annotation_calls[0]["question"]
     assert len(state["records"][0]["spec"]["b_evidence_annotations"]) == 10
     assert state["config"]["b_conditions"] == ["base", "literal11", "paraphrase11"]
-    assert len(state["records"][0]["spec"]["b_paraphrases"]) == 10
+    assert "b_paraphrases" not in state["records"][0]["spec"]
+    assert len(model.calls) == 2
     reused = prepare(path, tmp_path / "reused", Model(), None, interventions="c",
                      source_preparation=output, retries=0)
     assert len(reused["records"][0]["top10"]) == 10
@@ -413,24 +411,37 @@ def test_reuse_requires_explicit_current_evidence_policy(tmp_path):
 
 
 @pytest.mark.parametrize("count", [2, 9, 11])
-def test_b_wrong_paraphrase_count_not_cached_and_resume_keeps_selected_target(tmp_path, count):
-    class WrongCount(Model):
+def test_b_wrong_paraphrase_count_not_cached_and_resume_keeps_selected_target(tmp_path, monkeypatch, count):
+    from evidence_mdt import cli
+
+    class WrongCount(MockModel):
         def complete(self, payload):
             result = super().complete(payload)
-            if "paraphrases" in payload["instruction"]:
+            if payload["task"] == "preparation" and "original" in payload:
                 result.content["paraphrases"] = [f"Whole passage wording {i}." for i in range(count)]
             return result
 
     path, _ = source(tmp_path, 1)
     output = tmp_path / "prepared"
-    state = prepare(path, output, WrongCount(), MockDense(), interventions="b",
+    state = prepare(path, output, Model(), MockDense(), interventions="b",
                     tokenizer=Tokenizer(), fetcher=fetch, retries=0)
-    assert state["status"] == "incomplete"
-    saved = state["records"][0]["spec"]
-    assert "b_target_id" in saved and "b_paraphrases" not in saved
-    model = Model()
-    state = prepare(path, output, model, MockDense(), interventions="b",
-                    tokenizer=Tokenizer(), fetcher=fetch, retries=0)
-    assert state["status"] == "complete" and len(model.calls) == 1
-    assert state["records"][0]["spec"]["b_target_id"] == saved["b_target_id"]
-    assert len(state["records"][0]["spec"]["b_paraphrases"]) == 10
+    assert state["status"] == "complete"
+    run = tmp_path / "run"
+    argv = ["run", "--questions", str(path), "--corpus", str(output / "corpus.jsonl"),
+            "--output", str(run), "--model-backend", "mock", "--retrieval-backend", "mock",
+            "--query-manifest", str(output / "initial_queries.jsonl"), "--groups", "ordinary",
+            "--interventions", "b", "--intervention-spec", str(output / "intervention_spec.jsonl")]
+    monkeypatch.setattr(cli, "create_model", lambda *args: WrongCount())
+    with pytest.raises(ValueError, match="exactly 10 distinct paraphrases"):
+        cli.main(argv)
+    result_log = run / "results.jsonl"
+    saved = [json.loads(line) for line in result_log.read_bytes().splitlines()]
+    assert [r["variant"] for r in saved] == ["B:base", "B:literal11"]
+    monkeypatch.setattr(cli, "create_model", lambda *args: MockModel())
+    cli.main(argv)
+    final = [json.loads(line) for line in result_log.read_bytes().splitlines()]
+    assert final[:-1] == saved
+    assert final[-1]["b_target_audit"] == saved[-1]["b_target_audit"]
+    calls = [json.loads(line)["request"] for line in (run / "calls.jsonl").read_bytes().splitlines()]
+    generated_for = [r["original"]["chunk_id"] for r in calls if r["task"] == "preparation"]
+    assert generated_for == [saved[-1]["b_target_audit"]["b_target_id"]] * 2

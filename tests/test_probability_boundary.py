@@ -1,5 +1,6 @@
 """真实失败只提取概率向量；其余输入均为合成离线夹具，不使用医学答案。"""
 import copy
+import json
 
 import pytest
 
@@ -36,11 +37,31 @@ class VectorModel(Model):
         return ModelResult(copy.deepcopy(value), {"fixture": True}, {"total_tokens": 0})
 
 
-def runner_turn(tmp_path, model, labels):
+def runner_turn(tmp_path, model, labels, *, recover_numeric_probabilities=False):
     runner = Runner(model, Retriever([], MockDense()), tmp_path)
+    runner.recover_numeric_probabilities = recover_numeric_probabilities
     question = Question("synthetic", "fixture", "Choose a symbol",
                         {label: label for label in labels})
     return runner._turn("fixture-run", question, [], [], "expert", 0, 0, "fixture-turn")
+
+
+def test_numeric_strings_recovered_locally_and_logged(tmp_path):
+    original = response({"A": "0.55", "B": "0.03"})
+    model = VectorModel(original)
+    turn = runner_turn(tmp_path, model, "AB", recover_numeric_probabilities=True)
+    assert model.tasks == ["answer"]
+    assert turn.raw_response == {**original, "probabilities": {"A": 0.55, "B": 0.03}}
+    events = list(map(json.loads, (tmp_path / "events.jsonl").read_bytes().splitlines()))
+    decoded = next(event for event in events if event["type"] == "response_probability_strings_decoded")
+    assert decoded["original_probabilities"] == original["probabilities"]
+
+
+@pytest.mark.parametrize("value", ["true", "NaN", "1.01", "unknown"])
+def test_numeric_string_recovery_rejects_nonprobabilities(tmp_path, value):
+    model = VectorModel(response({"A": value, "B": "0.03"}))
+    with pytest.raises(ValueError, match="invalid probability value"):
+        runner_turn(tmp_path, model, "AB", recover_numeric_probabilities=True)
+    assert model.tasks == ["answer"]
 
 
 @pytest.mark.parametrize("probs", REAL_VECTORS)

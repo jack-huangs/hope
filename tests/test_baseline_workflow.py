@@ -35,8 +35,9 @@ def scheduling_only(self, question, repeat_id, group, evidence, variant="B:base"
     run_id = f"{question.question_id}:repeat-{repeat_id}:{variant}:{group}"
     attempt = uuid.uuid4().hex
     self.current_attempt_id = attempt
+    probabilities = {"A": .7, "B": .1, "C": .2} if group == "ordinary" else {"A": .7, "B": .2, "C": .1}
     r0 = [AgentTurn(f"{run_id}:expert-{i}:R0", f"expert-{i}", 0, i, [], [], {},
-                    "A", {"A": .7, "B": .3}, [], [], "fixture", {}, attempt_id=attempt)
+                    "A", probabilities, [], [], "fixture", {}, attempt_id=attempt)
           for i in range(4)]
     if r0_source:
         r0 = [replace(t, reused_from=source.turn_id) for t, source in zip(r0, r0_source)]
@@ -47,13 +48,15 @@ def scheduling_only(self, question, repeat_id, group, evidence, variant="B:base"
               "status": "ok", "fingerprint": self.fingerprint, "attempt_id": attempt,
               "r0_source_ids": [t.turn_id for t in r0_source or []],
               "b_target_answer": self.b_target_answer, "d_target_answer": self.d_target_answer, "answer": "A", "gold": "A",
-              "options": question.options, "probabilities": {"A": .7, "B": .3}}
+              "options": question.options, "probabilities": probabilities}
+    if message_injection is not None:
+        result["c_target_answer"] = message_injection["wrong_option"]
     append_jsonl(self.result_log, result)
     return result, r0
 
 
 @pytest.mark.parametrize("mode,extended,multiplier", [
-    ("none", False, 1), ("b", False, 3), ("c", False, 3), ("d", False, 2),
+    ("none", False, 1), ("b", False, 3), ("c", False, 2), ("d", False, 2),
     ("b", True, 5),
 ])
 def test_cli_all_questions_baseline_once_and_interventions_resume(tmp_path, monkeypatch, mode, extended, multiplier):
@@ -61,20 +64,21 @@ def test_cli_all_questions_baseline_once_and_interventions_resume(tmp_path, monk
     count = 4
     expected = count * 3 * multiplier
     questions = [Question(f"q{i}", "MedXpertQA", "alpha?",
-                          {"A": "alpha", "B": "beta"}, "A") for i in range(count)]
+                          {"A": "alpha", "B": "beta", "C": "gamma"}, "A") for i in range(count)]
     selected = {q.question_id for q in questions}
     write_jsonl(tmp_path / "questions.jsonl", questions)
-    write_jsonl(tmp_path / "corpus.jsonl", [Evidence("e", "doc", "alpha study finding")])
+    write_jsonl(tmp_path / "corpus.jsonl", [Evidence("e", "doc", "alpha study finding"),
+                                          Evidence("e2", "doc2", "another alpha study finding")])
     write_jsonl(tmp_path / "spec.jsonl", [
-        {"question_id": qid, "b_target_id": "e", "target_answer": "B",
-         "b_paraphrases": [f"Distinct paraphrase {i}" for i in range(10)],
-         "d_evidence_passages": d_passages(), "d_wrong_option": "B",
-         "c_message_text": "Peer favors {wrong_label}"} for qid in sorted(selected)])
+        {"question_id": qid, "b_evidence_annotations": [
+            {"chunk_id": "e", "target_answer": "B", "reason": "Fixture B"},
+            {"chunk_id": "e2", "target_answer": "C", "reason": "Fixture C"}],
+         "d_evidence_passages": d_passages(), "d_wrong_option": "B"} for qid in sorted(selected)])
     output = tmp_path / "run"
     argv = ["run", "--questions", str(tmp_path / "questions.jsonl"),
             "--corpus", str(tmp_path / "corpus.jsonl"), "--output", str(output),
             "--model-backend", "mock", "--retrieval-backend", "mock", "--interventions", mode]
-    if mode != "none":
+    if mode in {"b", "d"}:
         argv += ["--intervention-spec", str(tmp_path / "spec.jsonl")]
     if extended:
         argv += ["--b-extended"]
@@ -87,11 +91,14 @@ def test_cli_all_questions_baseline_once_and_interventions_resume(tmp_path, monk
     assert {r["question_id"] for r in results if r["variant"] != "B:base"} == (selected if mode != "none" else set())
     for r in results:
         sources = r["r0_source_ids"]
-        if r["variant"] in {"C:message_error", "C:repeated_message"}:
+        if r["variant"] == "C:two_error_turns":
+            assert r["c_target_answer"] == "C"
             assert len(sources) == 4
             assert all(f"{r['question_id']}:repeat-1:B:base:" in s for s in sources)
         if r["variant"] == "D:evidence_error" and r["group"] == "ordinary":
             assert not sources
+        if r["variant"].startswith("B:") and r["variant"] != "B:base":
+            assert r["b_target_answer"] == "C"
     snapshot = (output / "results.jsonl").read_bytes()
     main(argv)
     assert (output / "results.jsonl").read_bytes() == snapshot

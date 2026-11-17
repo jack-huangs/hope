@@ -5,7 +5,7 @@ from pathlib import Path
 import sys
 
 from evidence_mdt.env import load_env
-from evidence_mdt.models import create_model
+from evidence_mdt.models import DEFAULT_MODEL_BACKEND, REMOTE_MODEL_BACKENDS, create_model
 from evidence_mdt.retrieval import MedCPTDense
 from . import prepare
 
@@ -44,7 +44,7 @@ def main(argv=None):
         return 0
     parser.add_argument("--questions", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--model", choices=("deepseek", "qwen"), required=True)
+    parser.add_argument("--model", choices=REMOTE_MODEL_BACKENDS, default=DEFAULT_MODEL_BACKEND)
     parser.add_argument("--model-name")
     parser.add_argument("--source-preparation", type=Path,
                         help="Reuse a complete frozen preparation; generate only current intervention materials")
@@ -57,7 +57,8 @@ def main(argv=None):
     parser.add_argument("--seed", type=int, default=20261008)
     parser.add_argument("--retries", type=int, default=2)
     parser.add_argument("--fail-fast", action="store_true", help="Stop on the first preparation error without retrying")
-    parser.add_argument("--recover-minor", action="store_true", help="Fill missing B rewrites with bounded calls")
+    parser.add_argument("--recover-minor", action="store_true",
+                        help="Enable bounded B rewrite top-ups when running the prepared materials")
     parser.add_argument("--timeout", type=int, default=120)
     parser.add_argument("--max-records", type=int, default=8)
     parser.add_argument("--max-output-tokens", type=int,

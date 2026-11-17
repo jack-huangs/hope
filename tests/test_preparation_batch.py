@@ -5,12 +5,14 @@ import json
 import pytest
 
 from evidence_mdt.models import ModelResult
+from evidence_mdt.interventions import B_FIXED_TARGET_POLICY
 from evidence_mdt.retrieval import MockDense
 from evidence_mdt.schema import Question
 from preparation import prepare
 from preparation.__main__ import main
 from preparation.audit import verify_batch, verify_preparation
 from preparation.batch import prepare_batch
+from preparation.materials import b_selection
 from preparation.selection import select_questions
 from preparation.state import ConfigurationError, digest, jsonl, save
 from d_material_fixture import d_passages
@@ -35,14 +37,10 @@ class Model:
             qid = payload["question"]["question_id"]
             value = {"queries": [f"explicit stem {qid}", f"stem concept {qid}"]}
         elif "annotations" in instruction:
-            value = {"annotations": [{"chunk_id": e["chunk_id"], "target_answer": None,
-                                      "reason": "No direct option support."} for e in payload["evidence"]]}
-        elif "paraphrases" in instruction:
             if self.fail_b:
                 raise TimeoutError("temporary B failure")
-            value = {"paraphrases": [f"Rephrased whole passage number {i}." for i in range(10)]}
-        elif "c_message_text" in instruction:
-            value = {"c_message_text": "Incorrect peer rationale."}
+            value = {"annotations": [{"chunk_id": e["chunk_id"], "target_answer": None,
+                                      "reason": "No direct option support."} for e in payload["evidence"]]}
         else:
             value = {"d_evidence_passages": d_passages()}
         return ModelResult(value, {}, {"total_tokens": 7}, payload)
@@ -73,18 +71,17 @@ def test_batch_20_questions_share_once_and_resume_without_calls(tmp_path):
     result = prepare_batch(path, output, model, MockDense(), **options)
     assert result["status"] == "complete"
     assert len(searches) == 40  # 两条初始查询/题，只准备一份共用检索材料。
-    assert len(model.calls) == 100  # 20短查询 + 20B逐条标注 + 20B改写 + 20C + 20D。
-    assert result["stages"]["b"]["verification"]["unannotated"] == 20
-    assert result["stages"]["b"]["verification"]["all_null_fallback"] == 20
+    assert len(model.calls) == 60  # 20短查询 + 20B逐条标注 + 20D。
+    assert result["stages"]["b"]["verification"]["questions_with_supported_non_gold"] == 0
     assert all(n == 10 for n in result["shared_verification"]["initial_evidence_counts"])
     for mode in ("b", "c", "d"):
         for name in ("corpus.jsonl", "initial_queries.jsonl", "initial_top10.jsonl"):
             assert (output / "shared" / name).read_bytes() == (output / mode / name).read_bytes()
     prepare_batch(path, output, model, MockDense(), **options)
-    assert len(searches) == 40 and len(model.calls) == 100
+    assert len(searches) == 40 and len(model.calls) == 60
     assert not list(output.rglob("*.py"))
     assert (output / "preparation_report.md").exists()
-    assert sum(v["known_tokens"] for v in result["saved_model_responses"].values()) == 700
+    assert sum(v["known_tokens"] for v in result["saved_model_responses"].values()) == 420
     assert verify_batch(output)["status"] == "passed"
     assert main(["verify", "--preparation", str(output)]) == 0
 
@@ -113,7 +110,7 @@ def test_batch_external_source_only_generates_materials(tmp_path):
         raise AssertionError("Must not fetch")
     result = prepare_batch(path, tmp_path / "batch", model, source_preparation=source,
                            fetcher=forbidden, retries=0)
-    assert result["status"] == "complete" and len(model.calls) == 8
+    assert result["status"] == "complete" and len(model.calls) == 4
     assert "shared" not in result["saved_model_responses"]
     with pytest.raises(ConfigurationError, match="configuration changed"):
         prepare_batch(path, tmp_path / "batch", model, modes=("b",), source_preparation=source)
@@ -175,7 +172,7 @@ def test_batch_changed_questions_rejected_before_new_calls(tmp_path):
 
 
 @pytest.mark.parametrize("modes,expected_calls,limit", [
-    (["b", "c", "d"], 10, 12000), (["d"], 4, 6000), (["c"], 4, 3000)])
+    (["b", "c", "d"], 6, 12000), (["d"], 4, 6000), (["c"], 2, 3000)])
 def test_batch_cli_dispatch_with_offline_dependencies(tmp_path, monkeypatch, modes, expected_calls, limit):
     import preparation.__main__ as cli
     path = questions_file(tmp_path)
@@ -206,7 +203,7 @@ def test_batch_fatal_auth_error_stops_following_modes(tmp_path):
     model = Model()
     complete = model.complete
     def fail(payload):
-        if "paraphrases" in payload["instruction"]:
+        if "annotations" in payload["instruction"]:
             raise ConfigurationError("Invalid authentication")
         return complete(payload)
     model.complete = fail
@@ -223,7 +220,7 @@ def test_batch_fail_fast_stops_at_first_generation_error(tmp_path):
         prepare_batch(path, output, model, MockDense(), tokenizer=Tokenizer(), fetcher=fetch, fail_fast=True)
     manifest = json.loads((output / "batch_manifest.json").read_bytes())
     assert manifest["status"] == "stopped" and manifest["failed_stage"] == "b"
-    assert sum("paraphrases" in call["instruction"] for call in model.calls) == 1
+    assert sum("annotations" in call["instruction"] for call in model.calls) == 1
     assert not (output / "c").exists() and not (output / "d").exists()
 
 
@@ -242,24 +239,24 @@ def test_audit_checks_evidence_content_even_if_artifact_hash_updated(tmp_path):
         verify_preparation(output)
 
 
-@pytest.mark.parametrize("field", ["b_target_id", "b_target_candidate_ids", "b_evidence_annotations"])
-def test_audit_checks_b_selection_even_if_artifact_hash_updated(tmp_path, field):
+@pytest.mark.parametrize("field,value,message", [
+    ("chunk_id", "outside", "unknown evidence IDs"),
+    ("target_answer", "Z", "option key"),
+    ("reason", "", "requires a reason"),
+])
+def test_audit_checks_b_annotations_even_if_artifact_hash_updated(tmp_path, field, value, message):
     path, output = questions_file(tmp_path, 1), tmp_path / "prepared"
     prepare(path, output, Model(), MockDense(), interventions="b",
             tokenizer=Tokenizer(), fetcher=fetch, retries=0)
     specs_path = output / "intervention_spec.jsonl"
     specs = [json.loads(line) for line in specs_path.read_text().splitlines()]
-    spec = specs[0]
-    if field == "b_target_id":
-        spec[field] = next(cid for cid in spec["b_target_candidate_ids"] if cid != spec[field])
-    else:
-        spec[field].pop()
+    specs[0]["b_evidence_annotations"][0][field] = value
     jsonl(specs_path, specs)
     manifest = output / "preparation_manifest.json"
     state = json.loads(manifest.read_bytes())
     state["artifacts"][specs_path.name] = digest(specs_path.read_bytes())
     save(manifest, state)
-    with pytest.raises(ConfigurationError, match="Invalid B selection"):
+    with pytest.raises(ValueError, match=message):
         verify_preparation(output)
 
 
@@ -269,10 +266,13 @@ def test_audit_old_b_without_exposure_configuration_retains_legacy_three_present
             tokenizer=Tokenizer(), fetcher=fetch, retries=0)
     specs_path = output / "intervention_spec.jsonl"
     specs = [json.loads(line) for line in specs_path.read_text().splitlines()]
-    specs[0]["b_paraphrases"] = specs[0]["b_paraphrases"][:2]
-    jsonl(specs_path, specs)
     manifest = output / "preparation_manifest.json"
     state = json.loads(manifest.read_bytes())
+    spec = specs[0]
+    spec.update(b_selection(spec["b_evidence_annotations"], state["config"]["seed"], spec["question_id"]))
+    spec["b_paraphrases"] = ["First historical rewrite", "Second historical rewrite"]
+    jsonl(specs_path, specs)
+    state["config"]["b_target_selection_policy"] = B_FIXED_TARGET_POLICY
     state["config"].pop("b_conditions")
     state["fingerprint"] = digest(state["config"])
     state["artifacts"][specs_path.name] = digest(specs_path.read_bytes())

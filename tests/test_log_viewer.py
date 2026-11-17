@@ -62,6 +62,21 @@ def test_full_run_id_filter_and_offsets(store):
     assert raw["usage"]["total_tokens"]==12
 
 
+def test_outcome_filter_uses_completed_answers_and_supports_short_run_ids(store):
+    folder = store.root / "batch"
+    write(folder / "results.jsonl", [
+        {"run_id": "803:repeat-1:natural:ordinary", "answer": "A", "gold": "B"},
+        {"run_id": "803:repeat-2:natural:ordinary", "answer": "B", "gold": "B"},
+    ])
+    assert store.search(batch="batch")["total"] == 3
+    for outcome, repeat in [("correct", 2), ("incorrect", 1)]:
+        result = store.search("803:natural:ordinary", "batch", outcome)
+        assert result["total"] == 1
+        assert result["cases"][0]["outcome"] == outcome
+        assert str(result["cases"][0]["repeat_id"]) == str(repeat)
+        assert store.search("", "batch", outcome, offset=1)["cases"] == []
+
+
 def test_incomplete_append_and_refresh(store):
     path=store.root/"batch/calls.jsonl"
     with path.open("ab") as f:
@@ -81,6 +96,53 @@ def test_direct_answer_results_without_calls(tmp_path):
     case=store.case("direct","0:repeat-1:direct")
     assert case["meta"]["status"]=="complete"
     assert store.call("direct",1)["response"]["choices"][0]["message"]["content"]=="B"
+
+
+def test_parallel_question_folders_are_one_batch_and_keep_call_sources(tmp_path):
+    batch = tmp_path/'parallel'; batch.mkdir()
+    for i, qid in enumerate(['Text-1', 'Text-2'], 1):
+        folder=batch/'questions'/f'q{i:04d}';folder.mkdir(parents=True)
+        rid=f'{qid}:repeat-1:B:literal11:ordinary'
+        write(folder/'calls.jsonl',[call(rid,qid=qid)])
+        write(folder/'results.jsonl',[{'run_id':rid,'variant':'B:literal11','answer':'A','gold':'B'}])
+        write(folder/'events.jsonl',[])
+    # Aggregated result files do not contain wire requests and must not hide nested calls.
+    write(batch/'results.jsonl',[{'run_id':'summary-only'}])
+    store=viewer.LogStore(tmp_path)
+    assert len(store.batches())==1 and store.batches()[0]['question_sources']==2
+    assert store.search('', 'parallel')['total']==2
+    result=store.search('Text-2','parallel')['cases'][0]
+    case=store.case('parallel',result['run_id'])
+    assert case['meta']['status']=='complete'
+    assert case['source']=='runs/parallel/questions/q0002/calls.jsonl'
+    assert store.call('parallel',case['calls'][0]['line'])['request']['question']['question_id']=='Text-2'
+    with (batch/'questions/q0001/calls.jsonl').open('a', encoding='utf-8') as stream:
+        stream.write(json.dumps(call('Text-1:repeat-1:B:literal11:ordinary', qid='Text-1'))+'\n')
+    assert store.call('parallel',case['calls'][0]['line'])['request']['question']['question_id']=='Text-2'
+    assert store.graph('parallel',result['run_id'])['batch']=='parallel'
+    write(batch/'questions/q0002/results.jsonl',[{'run_id':result['run_id'],'answer':'B','gold':'B'}])
+    assert store.case('parallel',result['run_id'])['meta']['answer']=='B'
+    for invalid in ['parallel/questions/../q0001', 'parallel/questions/q0001/calls.jsonl']:
+        with pytest.raises(ValueError):store.batch_path(invalid)
+
+
+def test_scripted_turns_are_not_model_calls(tmp_path):
+    folder=tmp_path/'new';folder.mkdir()
+    rid='803:repeat-1:C:two_error_turns:ordinary'
+    response={'answer':'B','probabilities':{'A':.1,'B':.9},'claims':[], 'opinion':'preset'}
+    write(folder/'calls.jsonl',[call(rid)])
+    write(folder/'results.jsonl',[{'run_id':rid,'variant':'C:two_error_turns','attempt_id':'a','answer':'B','gold':'A','c_target_answer':'B'}])
+    write(folder/'events.jsonl',[
+        {'run_id':rid,'type':'injection','attempt_id':'a','turn_id':'t','insertion_point':'speaker_turn'},
+        {'run_id':rid,'type':'turn','attempt_id':'a','turn_id':'t','role':'expert','round_id':2,'order':1,
+         'answer':'B','raw_response':response,'claims':[], 'opinion':'preset'},
+    ])
+    store=viewer.LogStore(tmp_path)
+    case=store.case('new',rid)
+    assert len(case['calls'])==1 and len(case['scripted_turns'])==1
+    graph=store.graph('new',rid)
+    scripted=next(n for n in graph['nodes'] if n['raw_id']=='t')
+    assert scripted['data']['scripted'] is True and scripted['call_line'] is None
 
 
 def test_results_update_refreshes_status_without_new_calls(store):

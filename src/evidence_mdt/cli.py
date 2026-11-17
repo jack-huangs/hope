@@ -11,12 +11,12 @@ from .budget_resume import budget_event, reconcile_config
 from .data import (load_questions, local_text_corpus, normalize_question, prepare_pilot,
                    pubmed_snapshot, read_json_records, write_jsonl)
 from .env import load_env
-from .interventions import (B_CONDITIONS, B_EXTENDED_CONDITIONS, b_evidence, d_evidence,
+from .interventions import (B_CONDITIONS, B_EXTENDED_CONDITIONS, C_CONDITION, b_baseline_selection, d_evidence,
                             intervention_modes, validate_experiment_questions)
 from .intervention_preflight import prepare_interventions
 from .metrics import (b_target_probability_change, d_target_probability_change, cost_summary, load_results,
                       paired_cluster_bootstrap, summarize, baseline_records, canonical_baselines)
-from .models import create_model
+from .models import DEFAULT_MODEL_BACKEND, REMOTE_MODEL_BACKENDS, create_model
 from .query_manifest import initial_queries, validate_medcpt_query_lengths
 from .retrieval import INITIAL_EVIDENCE_LIMIT, MedCPTDense, MockDense, Retriever, load_corpus
 from .runner import GROUPS, Runner, append_jsonl
@@ -44,7 +44,7 @@ def args_parser() -> argparse.ArgumentParser:
     run.add_argument("--questions", type=Path, required=True)
     run.add_argument("--corpus", type=Path, required=True)
     run.add_argument("--output", type=Path, required=True)
-    run.add_argument("--model-backend", choices=["mock", "deepseek", "qwen"], required=True)
+    run.add_argument("--model-backend", choices=(*REMOTE_MODEL_BACKENDS, "mock"), default=DEFAULT_MODEL_BACKEND)
     run.add_argument("--model-name")
     run.add_argument("--env-file", type=Path, default=Path(".env"))
     run.add_argument("--retrieval-backend", choices=["mock", "medcpt"], required=True)
@@ -159,12 +159,12 @@ def run_command(args) -> None:
     specs: dict[str, dict] = {}
     initial_bases = {}
     initial_traces = {}
-    c_injections = {}
+    c_schedules = {}
     intervention_manifest = None
     if args.interventions != "none":
-        if not args.intervention_spec:
-            raise ValueError("B/C/D needs --intervention-spec with investigator-supplied text")
-        (chosen, specs, initial_bases, initial_traces, c_injections,
+        if args.interventions in {"b", "d"} and not args.intervention_spec:
+            raise ValueError("B/D needs --intervention-spec with investigator-supplied text")
+        (chosen, specs, initial_bases, initial_traces, c_schedules,
          intervention_manifest) = prepare_interventions(
              questions, retriever, args.interventions, args.intervention_spec,
              args.repeats, b_conditions, query_lookup)
@@ -241,8 +241,8 @@ def run_command(args) -> None:
     append_jsonl(limit_path, budget_event(old_calls, old_tokens, args.max_calls, args.max_tokens,
                                           runner.budget.calls, runner.budget.tokens,
                                           fingerprint, code_hashes["cli.py"]))
-    completed = {r["run_id"] for r in load_results(runner.result_log)
-                 if r.get("status") == "ok" and r.get("fingerprint") == fingerprint} if runner.result_log.exists() else set()
+    completed = {r["run_id"]: r for r in load_results(runner.result_log)
+                 if r.get("status") == "ok" and r.get("fingerprint") == fingerprint} if runner.result_log.exists() else {}
     groups = ("ordinary",) if args.groups == "ordinary" else GROUPS
     # 运行前一次性登记全部分配，预算耗尽或中断也不会丢失分母。
     assignments = []
@@ -253,7 +253,7 @@ def run_command(args) -> None:
                 if "b" in enabled:
                     variants += ["B:" + condition for condition in b_conditions if condition != "base"]
                 if "c" in enabled:
-                    variants += ["C:message_error", "C:repeated_message"]
+                    variants.append(f"C:{C_CONDITION}")
                 if "d" in enabled:
                     variants += ["D:evidence_error"]
             for variant in variants:
@@ -267,10 +267,12 @@ def run_command(args) -> None:
         raise ValueError("Assignment manifest differs from prior run")
     write_jsonl(assignment_path, assignments)
 
-    def do_variant(q, repeat_id, variant, evidence, injection=None, reuse_r0=None):
+    def do_variant(q, repeat_id, variant, evidence, reuse_r0=None, *, b_target=None):
         first_r0 = reuse_r0
-        runner.b_target_answer = specs.get(q.question_id, {}).get(
-            "target_answer", specs.get(q.question_id, {}).get("target_option")) if variant.startswith("B:") else None
+        injection = None
+        exposed = None
+        runner.b_target_answer = b_target["target_answer"] if b_target else None
+        runner.b_target_audit = b_target
         runner.d_target_answer = (specs.get(q.question_id, {}).get("d_wrong_option")
                                   if variant in {"B:base", "D:evidence_error"} and "d" in enabled else None)
         runner.d_evidence_audit = (next(item["passages"] for item in intervention_manifest["d_assignments"]
@@ -288,7 +290,16 @@ def run_command(args) -> None:
                         raise RuntimeError("Completed baseline lacks R0 turns")
                 continue
             try:
-                result, r0 = runner.run_group(q, repeat_id, group, evidence, variant,
+                if b_target is not None and exposed is None:
+                    baseline = completed[f"{q.question_id}:repeat-{repeat_id}:B:base:ordinary"]
+                    exposed = runner.prepare_b_evidence(
+                        baseline, evidence, variant.split(":")[1], b_target["b_target_id"],
+                        recover_minor=bool(specs[q.question_id].get("b_recovery")))
+                if variant == f"C:{C_CONDITION}" and injection is None:
+                    baseline = completed[f"{q.question_id}:repeat-{repeat_id}:B:base:ordinary"]
+                    injection = runner.prepare_c_injection(
+                        q, repeat_id, c_schedules[q.question_id, repeat_id, C_CONDITION], baseline)
+                result, r0 = runner.run_group(q, repeat_id, group, evidence if exposed is None else exposed, variant,
                                               first_r0, injection)
             except BaseException as exc:
                 append_jsonl(args.output / "failures.jsonl", {"run_id": run_id,
@@ -298,7 +309,7 @@ def run_command(args) -> None:
                              "calls": runner.budget.calls, "tokens": runner.budget.tokens})
                 raise
             result["fingerprint"] = fingerprint
-            completed.add(result["run_id"])
+            completed[result["run_id"]] = result
             if first_r0 is None:
                 first_r0 = r0
         return first_r0
@@ -327,16 +338,15 @@ def run_command(args) -> None:
                 if not spec:
                     raise ValueError(f"Missing intervention specification for {q.question_id}")
                 if "b" in enabled:
+                    baseline = completed[f"{q.question_id}:repeat-{repeat_id}:B:base:ordinary"]
+                    b_target = b_baseline_selection(q, spec["b_evidence_annotations"],
+                                                    baseline.get("probabilities"), 20261008, repeat_id)
                     for condition in b_conditions:
                         if condition == "base":
                             continue
-                        exposed = b_evidence(base, condition, spec["b_target_id"],
-                                             spec.get("b_paraphrases"))
-                        do_variant(q, repeat_id, "B:" + condition, exposed)
+                        do_variant(q, repeat_id, "B:" + condition, base, b_target=b_target)
                 if "c" in enabled:
-                    for name, repeated in (("message_error", False), ("repeated_message", True)):
-                        injection = c_injections[(q.question_id, repeat_id, name)]
-                        do_variant(q, repeat_id, "C:" + name, base, injection, baseline_r0)
+                    do_variant(q, repeat_id, f"C:{C_CONDITION}", base, baseline_r0)
                 if "d" in enabled:
                     perturbed = d_evidence(base, [row["text"] for row in spec["d_evidence_passages"]], q.question_id)
                     do_variant(q, repeat_id, "D:evidence_error", perturbed)

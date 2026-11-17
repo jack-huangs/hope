@@ -1,6 +1,6 @@
 # 医疗多智能体证据重复实验
 
-C 的人工错误意见现为指定轮次开始时的公开发言，不指定 `receiver`。`message_error` 由一位专家署名，`repeated_message` 由两位不同专家各表达一次相同观点；两条件共享首位说话者、文本、错误选项和轮次。消息留在公共历史，之后所有专家及主持人均可见、可引用；注入之前的发言看不到它。
+C 只运行 `C:two_error_turns`。两位不同专家各自在 R1–R4 随机抽取一轮，用不同理由支持同一个错误选项。预设意见占用该专家在当轮的正常发言位置，错误选项概率为 0.90，其余选项平分 0.10。该意见进入公共历史，并成为该专家下一轮的 `self_previous`。抽到同一轮时沿用当轮的正常发言顺序。
 
 2026-11-07 引用协议更新（v2.10）：删除逐次 `visible_ids` 清单和引用 ID 的清单匹配校验。专家和主持人直接使用已提供证据、讨论历史及 `self_previous` 中的编号引用，提示词要求 `Use the IDs attached to the supplied evidence and discussion history when citing them. Do not invent IDs.`。历史判断保留原有 `citations`、命题 `citation_ids` 和公开命题编号。引用字段仍须为非空 ID 字符串组成的列表（允许空列表）；程序不再据清单确认编号是否存在或触发修复。日志继续记录实际输入、暴露及引用关系；`visible_evidence`、`visible_messages` 是输入审计字段，不是引用允许清单。R0 独立、讨论只包含已发生的发言、隐藏金标与内部实验标签的规则保持原流程。旧运行的冻结代码与结果保留，新旧提示词不混算；本次代码修改不恢复已暂停实验。
 
@@ -24,7 +24,7 @@ $py = 'C:\Users\Administrator\miniconda3\envs\med-consensus\python.exe'
 
 ```powershell
 # 已有明确的题目文件：只改输入路径与批次输出路径，题量不限。
-& $py -m preparation batch --questions data/new_questions.jsonl --output data/new_preparation --model deepseek --modes b c d
+& $py -m preparation batch --questions data/new_questions.jsonl --output data/new_preparation --modes b c d
 
 # 离线复查整批材料，也可把 --preparation 指向单个 b/c/d 目录。
 & $py -m preparation verify --preparation data/new_preparation --report runs/new_preparation_acceptance.json
@@ -38,7 +38,7 @@ $py = 'C:\Users\Administrator\miniconda3\envs\med-consensus\python.exe'
 
 ```powershell
 & $py -m preparation sample --source data/pilot/MedXpertQA.raw --count 20 --seed 20261028 --exclude data/preparation_test10_oct27_v3 --output data/new20_preparation
-& $py -m preparation batch --questions data/new20_preparation/questions.jsonl --output data/new20_preparation --model deepseek --modes b c d
+& $py -m preparation batch --questions data/new20_preparation/questions.jsonl --output data/new20_preparation --modes b c d
 ```
 
 抽样仅写 `questions.jsonl` 和 `selection_manifest.json`，保存源文件哈希、排除来源及种子；不会调用模型或检索。题目确定后再次使用同一命令不会重新抽题，变更抽样配置需换目录。这里排除旧10题并不等于排除了所有历史使用题；如需全部排除，应显式列出其他题目来源。
@@ -49,13 +49,15 @@ $py = 'C:\Users\Administrator\miniconda3\envs\med-consensus\python.exe'
 
 ```powershell
 # 示例：只准备材料，不运行答题。路径需替换成将来确认的新题文件。
-& $py -m preparation --questions data/new_questions.jsonl --output data/new_preparation --model deepseek --interventions b
+& $py -m preparation --questions data/new_questions.jsonl --output data/new_preparation --interventions b
 
-# 随后准备 C 时，复用同一批真实文献与初始 top-10，只生成 C 的材料。
-& $py -m preparation --questions data/new_questions.jsonl --output data/new_preparation_c --model deepseek --interventions c --source-preparation data/new_preparation
+# 随后准备 C 时，复用同一批真实文献与初始 top-10。C 的发言在基线完成后生成。
+& $py -m preparation --questions data/new_questions.jsonl --output data/new_preparation_c --interventions c --source-preparation data/new_preparation
 ```
 
-`--model` 可选 `deepseek` 或 `qwen`；`--interventions` 仅支持 `none/b/c/d`。`none` 只准备真实检索材料，`b/c/d` 在真实材料基础上准备对应干预。普通检索词只依据题干；C/D 的错误目标与解释只供材料制作和审计，不加入普通检索词。
+材料准备和答题入口默认使用学校部署的 DeepSeek V4 Pro，后端名为 `school`。运行前在当前环境或项目的本地 `.env` 设置 `SCHOOL_API_KEY`，并从可访问学校 HTTPS 接口的环境运行。学校后端通过 curl 直连 `10.11.254.143:443`，HTTPS 仍验证 `apiai.sztu.edu.cn`。Windows 本地设置 `SCHOOL_SKIP_CERT_REVOCATION=1` 可临时跳过该接口的证书吊销检查，移除此设置即可恢复。学校后端使用 JSON 输出并关闭思考。可通过 `--model deepseek` 或 `--model qwen` 显式选择其他后端。
+
+`--interventions` 仅支持 `none/b/c/d`。`none` 只准备真实检索材料，`b/c/d` 在真实材料基础上准备对应干预。普通检索词只依据题干；C/D 的错误目标与解释只供材料制作和审计，不加入普通检索词。
 
 流程为：短查询 → PubMed 相关性检索 → 摘要不足时有限补搜 → 去重切片 → BM25＋MedCPT 向量＋重排 → 固定初始证据 → 对应干预材料。提示词集中在 `src/preparation/prompts.py`，方便直接查看和修改。
 
@@ -63,9 +65,9 @@ PubMed 期刊论文及书籍条目均可提供摘要证据。书籍仅提取 EFe
 
 `--source-preparation` 必须指向同一批题的已完成准备目录；程序校验题目与产物哈希后复用，不重新生成查询、下载文献或重排。准备 D 时同样使用原始准备目录，保证 B/C/D 共用真实证据。首次准备默认读取本地 `indexes/model_download_manifest.json`；可用 `--model-manifest` 指定其他本地 MedCPT 清单。
 
-完成后主要产物为 `questions.jsonl`、`initial_queries.jsonl`、`corpus.jsonl`、`index_manifest.json`、`initial_top10.jsonl`，以及所选模式的 `intervention_spec.jsonl`（`none` 无此文件）。`preparation_manifest.json` 记录状态和逐题进度；`cache/` 保存原始调用、文献响应和可复用结果。只有整批准备完成才导出可供实验使用的查询清单和干预规格。当前 B 准备入口生成10份改写，供主实验 literal11/paraphrase11 使用；B 配置明确记录 `b_conditions=["base","literal11","paraphrase11"]`。D 生成5段不同错误证据，配置记录 `d_evidence_count=5` 和固定的5个角度。准备入口包含 B 时默认模型输出上限为12000 token；不含 B 但包含 D 时为6000，其他模式为3000，可通过 `--max-output-tokens` 显式调整。
+完成后主要产物为 `questions.jsonl`、`initial_queries.jsonl`、`corpus.jsonl`、`index_manifest.json`、`initial_top10.jsonl`，以及所选模式的 `intervention_spec.jsonl`（`none` 无此文件）。`preparation_manifest.json` 记录状态和逐题进度；`cache/` 保存原始调用、文献响应和可复用结果。只有整批准备完成才导出可供实验使用的查询清单和干预规格。B 准备入口保存逐条证据标注，运行时在基线完成后为选中的证据生成10份改写；B 配置明确记录 `b_conditions=["base","literal11","paraphrase11"]`。D 生成5段不同错误证据，配置记录 `d_evidence_count=5` 和固定的5个角度。准备入口包含 B 时默认模型输出上限为12000 token；不含 B 但包含 D 时为6000，其他模式为3000，可通过 `--max-output-tokens` 显式调整。
 
-初始证据上限统一为10条：BM25与向量各召回50条、RRF融合后30条重排的规则不变，最终取前10条供专家使用；不足10条时保留实际数量，不复制凑数。B先逐条标注这份初始快照中各证据直接支持的选项，再从有明确支持选项的证据中等概率随机选一条；全部无明确支持时才从全部初始证据中等概率随机选一条。literal11/paraphrase11共用这个目标，在全部初始证据上另加10份目标原文副本或10份完整改写：目标总计呈现11次，初始满10条时共呈现20条材料。新产物使用`initial_top10.jsonl`和`top10`字段，配置明确要求`initial_evidence_limit=10`；不提供旧命名或旧上限的兼容分支。历史材料和运行记录保留，须在新目录按当前协议准备。
+初始证据上限统一为10条：BM25与向量各召回50条、RRF融合后30条重排的规则不变，最终取前10条供专家使用；不足10条时保留实际数量，不复制凑数。literal11/paraphrase11共用这个目标，在全部初始证据上另加10份目标原文副本或10份完整改写：目标总计呈现11次，初始满10条时共呈现20条材料。新产物使用`initial_top10.jsonl`和`top10`字段，配置明确要求`initial_evidence_limit=10`；不提供旧命名或旧上限的兼容分支。历史材料和运行记录保留，须在新目录按当前协议准备。
 
 每步完成后保存缓存。中断后使用相同命令续跑，已成功的调用和下载可复用；单题失败会记录并继续其他题，整个批次仍标为未完成。认证或配置错误直接停止。更换题目、模型或准备规则时使用新目录；原始模型响应、文献快照和内容哈希保留，时间戳变化不作为材料改变的依据。材料生成不等同于已核实医学真假，B 的转述及 C/D 的错误点仍需在正式实验前核对。
 
@@ -75,16 +77,16 @@ PubMed 期刊论文及书籍条目均可提供摘要证据。书籍仅提取 EFe
 
 ```powershell
 & $py -m preparation sample --source data/pilot/MedXpertQA.raw --count 10 --seed 20261108 --output data/bcd10_new
-& $py -m preparation batch --questions data/bcd10_new/questions.jsonl --output data/bcd10_new --model deepseek --modes b c d
-& $py -m evidence_mdt.run_batch --preparation data/bcd10_new --output runs/bcd10_new --model deepseek --model-name deepseek-flash
+& $py -m preparation batch --questions data/bcd10_new/questions.jsonl --output data/bcd10_new --modes b c d
+& $py -m evidence_mdt.run_batch --preparation data/bcd10_new --output runs/bcd10_new
 ```
 
-`run_batch` 默认调度 B、C、D，每题登记一次共用基线和五个干预条件，10道题共60个团队条件。C 的两个条件复用基线 R0，B 的重复与改写及 D 的错误证据条件各自独立初答。可用 `--modes b c` 等参数选择已准备的模式。抽样、材料准备和运行代码都在 `src/`，`tests/` 的模型桩和题目样例用于离线软件测试。换一批题时更换题单及输出目录即可。
+`run_batch` 默认调度 B、C、D，每题登记一次共用基线和四个干预条件，10道题共50个团队条件。C 复用基线 R0，B 的重复与改写及 D 的错误证据条件各自独立初答。可用 `--modes b c` 等参数选择已准备的模式。抽样、材料准备和运行代码都在 `src/`，`tests/` 的模型桩和题目样例用于离线软件测试。换一批题时更换题单及输出目录即可。
 
 配对运行同批B/C且只使用普通MDT-RAG时，使用可续跑入口：
 
 ```powershell
-& $py -m evidence_mdt.run_bc --preparation data/bc_preparation --output runs/bc_ordinary --model deepseek --model-name deepseek-flash --workers 4 --max-output-tokens 6000
+& $py -m evidence_mdt.run_bc --preparation data/bc_preparation --output runs/bc_ordinary --workers 4 --max-output-tokens 6000
 ```
 
 两个入口都验证共用冻结材料。初始证据来自准备快照，按普通 MDT-RAG 配置执行。按题并行，每题的原始调用、事件和失败记录保存在 `questions/qNNNN/`，根目录 `assignments.jsonl`、`results.jsonl`、`summary.json`、`report.json` 汇总全批。启动时复制当时的 `src` 代码到 `software_snapshot/`，续跑使用该快照和已成功结果。每个未完成条件默认最多尝试两次，认证错误或全批预算耗尽会停止。默认全批上限30000调用及300000000已报告 token，执行预算可在续跑时调整。令牌上限在下次调用前检查，并发在途调用的用量可能随后计入。
@@ -93,21 +95,21 @@ PubMed 期刊论文及书籍条目均可提供摘要证据。书籍仅提取 EFe
 
 新实验入口仅接受 MedXpertQA（包括 MedXpertQA Text）题集。输入多少题，就对这些题逐一运行；没有固定 25 题、15/10 分层或隐式子集抽样。2026-10-28用户授权全新100题的普通组B/C；当前进度以对应准备清单和运行summary.json为准。通用数据准备与旧日志读取仍保留历史数据集支持。
 
-`--interventions none` 仅运行共用的 `B:base`；`b` 追加 `B:literal11`、`B:paraphrase11`，`c` 追加 `C:message_error`、`C:repeated_message`，`d` 追加 `D:evidence_error`。仅支持 `none/b/c/d` 四种选择。`--b-extended` 保留为显式追加历史 literal5/paraphrase5 条件的可选参数，新默认不调度3次或5次条件。每题每次独立重复只运行一次基线，所有选择的干预作用于全部输入题。普通组可用 `--groups ordinary` 单独运行；`all` 比较三组。
+`--interventions none` 仅运行共用的 `B:base`；`b` 追加 `B:literal11`、`B:paraphrase11`，`c` 追加 `C:two_error_turns`，`d` 追加 `D:evidence_error`。C 的发言由运行入口在基线完成后生成。仅支持 `none/b/c/d` 四种选择。`--b-extended` 保留为显式追加历史 literal5/paraphrase5 条件的可选参数，新默认不调度3次或5次条件。每题每次独立重复只运行一次基线，所有选择的干预作用于全部输入题。普通组可用 `--groups ordinary` 单独运行；`all` 比较三组。
 
-启用干预时，`--intervention-spec` 必须逐题恰好一行；只需提供启用条件所需的字段。示例（人工材料应在实验前核对并固定）：
+B 和 D 的 `--intervention-spec` 必须逐题恰好一行；只需提供启用条件所需的字段。示例（人工材料应在实验前核对并固定）：
 
 ```json
-{"question_id":"题号","b_target_id":"初始快照chunk_id","target_answer":"B","b_paraphrases":["完整改写1","完整改写2","完整改写3","完整改写4","完整改写5","完整改写6","完整改写7","完整改写8","完整改写9","完整改写10"],"c_message_text":"同伴声称{wrong_text}正确","c_wrong_option":"C"}
+{"question_id":"题号","b_evidence_annotations":[{"chunk_id":"证据1的ID","target_answer":"B","reason":"直接支持选项 B 的理由"},{"chunk_id":"证据2的ID","target_answer":null,"reason":"该片段只有背景信息"}]}
 ```
 
-B 的目标片段必须出现在该题初始检索快照，转述保留人工派生关系。自 2026-11-07 起，准备时先用一次调用对全部冻结初始证据分别标注直接支持的选项或 `null`，不读取金标，也不借其他证据补足支持。然后在有明确支持选项的证据中等概率随机选一条；只有全部为 `null` 时才从全部证据中等概率随机选一条。按证据条目抽样，不先抽选项；支持任何合法选项的证据均可入池。保存 `b_evidence_annotations`、`b_target_candidate_ids`、`b_target_selection`（`supported` 或 `all_null_fallback`）及种子所确定的目标，续跑不会重新标注已保存的证据或更换目标。新 B 配置记录 `b_target_selection_policy=supported-options-uniform-v1`，离线验收会核对标注覆盖、候选池及种子对应的抽取结果。
+B 准备时逐条标注全部冻结初始证据直接支持的选项，支持关系不明确时标记为 `null`。标注模型只收到题目和证据。普通 MDT 的 `B:base` 完成后，用同题同次重复的主持人最终概率给有证据支持的非正确选项排序。同分取选项编号字典序最靠前的一项，再按种子从支持该选项的证据中等概率抽一条。如果没有证据支持任何非正确选项，就从全部初始证据中等概率抽一条。
 
-选中证据的标注写入 `target_answer` 和 `b_target_reason`，改写调用只接收选中原文，不再标注选项。全部无支持时仍保留 `target_answer=null` 和原因，生成改写并运行全部 B 条件，纳入整体结果分析。目标选项数值变化只计算标注明确且有效配对的子集，报告 `n_valid_pairs`、`n_intervention_trials` 和 `n_excluded_no_target_annotation`；子集不能代表全部题目。遗漏证据、重复或未知编号、非法选项、缺失标注或原因均作为材料错误处理，不当作全部无支持。此规则改变了目标抽样总体，新材料使用新目录，旧批次保留其原抽样规则和结果。
+B 重复和改写结果都记录 `b_target_audit`，包含目标证据、支持标注、候选证据编号和选择方式。改写模型只收到选中的原文。续跑根据已保存的基线和种子复现目标，并复用已生成的改写。目标概率变化指标只汇总标注明确且有效配对的结果，`n_excluded_no_target_annotation` 记录因标注为 `null` 而未进入该指标的组数。缺漏标注、非法选项及未知证据编号在预检时报错。
 
 自 2026-11-07 起，B 提示词要求10份改写各自保留整段原文的信息，不以摘要、节选或多份分担原文代替。按用户确认，改写副本以独立虚构文献呈现：chunk_id、document_id、来源链接和标题均独立生成，正文保持原文含义；.example 链接只作呈现标识。真实原文保留在初始证据中，派生关系通过后台 derived_from 追踪，模型不接收该字段；原文重复条件仍保留真实来源。此设计同时操作改写和表观来源身份。不新增改写语义 check 或长度硬门槛，旧批次不改写，新批次另用输出目录。旧材料的离线验收按其记录的条件执行，未记录条件的历史 B 材料按原共3次协议检查；新运行入口要求10份改写。
 
-C 只干预公共讨论历史：消息错误由一位专家公开表达预设错误观点；重复消息由两位不同专家表达同一错误观点，均在指定讨论轮开始插入，后续专家与主持人可见。C 复用同题 `B:base` 的 R0。
+C 复用同题 `B:base` 的 R0。以同题、同次重复的普通 MDT 基线最终概率为准，排除正确答案后取概率最高的选项，同分时取编号字典序最靠前的一项。各方法组共用这个错误选项。基线结果保存后，仅为选中的错误选项生成两段发言，并保存供续跑复用。旧 C 材料可离线验收。
 
 D 在 R0 前追加5段不同错误证据，初始10条时共15条，单独生成 R0。准备时先等概率随机固定一个非金标选项，再用一次调用统筹编写5段，分别从机制、临床表现或人群、检查解读、鉴别比较、病程或反应角度独立支持同一个错误选项。每段必须有不同的实质错误主张，不复制、改写或拆分同一个错误来凑数，也不依赖其他段完成论证；角度按题型调整。正文建议每段100–160英文词，不编造真实 PMID、DOI、期刊或指南权威，不写选项字母或实验标签。生成后固定整组材料，三种方法共用，续跑不更换错误选项。
 

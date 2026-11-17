@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import math
@@ -11,11 +12,13 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
-from .models import Model, ModelResponseError
+from .interventions import (B_CONDITIONS, C_CONDITION, C_WRONG_PROBABILITY, b_evidence,
+                            c_target_option, validate_c_messages)
+from .models import Model, ModelResponseError, ModelResult
 from .retrieval import Retriever
-from .prompts import PROMPT_VERSION
+from .prompts import B_PARAPHRASE, C_MATERIAL, PROMPT_VERSION
 from .schema import (AgentTurn, Budget, Claim, DependencyEdge, Evidence, Question,
-                     validate_answer)
+                     claim_text, validate_answer)
 
 
 GROUPS = ("ordinary", "semantic", "semantic_retrieval")
@@ -81,10 +84,12 @@ class Runner:
         self.last_model_revision = model.name
         self.fingerprint: str | None = None
         self.b_target_answer: str | None = None
+        self.b_target_audit: dict[str, Any] | None = None
         self.d_target_answer: str | None = None
         self.d_error_explanation: str | None = None
         self.d_evidence_audit: list[dict[str, Any]] = []
         self.fail_fast = False
+        self.recover_numeric_probabilities = False
         self.current_attempt_id: str | None = None
 
     def _event(self, item: dict[str, Any]) -> None:
@@ -162,7 +167,7 @@ class Runner:
                              "kind": "claim", "source_id": claim.claim_id})
                 self._event({"run_id": run_id, "type": "edge",
                              **asdict(DependencyEdge(claim.claim_id, claim_id, "displayed_as", -1))})
-            claims.append({"id": claim_id, "text": claim.text, "answer": claim.answer,
+            claims.append({"id": claim_id, "claim": claim.text, "answer": claim.answer,
                            "citation_ids": list(claim.citation_ids), "polarity": claim.polarity,
                            "conditions": claim.conditions})
         return {"id": own_id, "role": turn.role, "round_id": turn.round_id,
@@ -171,38 +176,102 @@ class Runner:
                 "opinion": turn.opinion}
 
     def invoke(self, run_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        return self._invoke_result(run_id, payload, self.model).content
+
+    def _invoke_result(self, run_id: str, payload: dict[str, Any], model: Model) -> ModelResult:
         self.budget.before_call()
         started = time.time()
         try:
-            result = self.model.complete(payload)
+            result = model.complete(payload)
         except ModelResponseError as exc:
             self.budget.after_call(exc.usage)
-            append_jsonl(self.call_log, {"run_id": run_id, "model": self.model.name,
+            append_jsonl(self.call_log, {"run_id": run_id, "model": model.name,
                                          "request": payload, "wire_request": exc.wire_request,
                                          "response": exc.raw, "usage": exc.usage,
-                                         "model_revision": exc.raw.get("model", self.model.name),
+                                         "model_revision": exc.raw.get("model", model.name),
                                          "status": "failed", "error": str(exc), "started_at": started,
                                          "elapsed_seconds": time.time() - started})
             raise
         except Exception as exc:
             # 网络失败也已经消耗一次尝试；服务端未给 usage 时 token 只能记为未知。
             self.budget.after_call({})
-            append_jsonl(self.call_log, {"run_id": run_id, "model": self.model.name,
+            append_jsonl(self.call_log, {"run_id": run_id, "model": model.name,
                                          "request": payload, "error": repr(exc),
                                          "usage": {}, "status": "failed",
                                          "started_at": started, "elapsed_seconds": time.time() - started})
             raise
         self.budget.after_call(result.usage)
-        self.last_model_revision = result.raw.get("model", self.model.name)
-        append_jsonl(self.call_log, {"run_id": run_id, "model": self.model.name,
+        self.last_model_revision = result.raw.get("model", model.name)
+        append_jsonl(self.call_log, {"run_id": run_id, "model": model.name,
                                      "request": payload, "wire_request": result.wire_request,
                                      "response": result.raw,
-                                     "usage": result.usage, "model_revision": result.raw.get("model", self.model.name),
+                                     "usage": result.usage, "model_revision": self.last_model_revision,
                                      "status": "ok", "started_at": started,
                                      "elapsed_seconds": time.time() - started})
         if self.budget.tokens > self.budget.max_tokens:
             raise RuntimeError("API token budget exhausted after response")
-        return result.content
+        return result
+
+    def prepare_b_evidence(self, baseline: dict[str, Any], evidence: list[Evidence], condition: str,
+                           target_id: str, *, recover_minor: bool = False) -> list[Evidence]:
+        if not condition.startswith("paraphrase"):
+            return b_evidence(evidence, condition, target_id)
+
+        from preparation import recover_b_paraphrases
+        from preparation.materials import validate_b_paraphrases
+        from preparation.state import Cache, digest
+
+        target = next(e for e in evidence if e.chunk_id == target_id)
+        run_id = f"{baseline['question_id']}:repeat-{baseline['repeat_id']}:B:{B_CONDITIONS[-1]}:ordinary"
+        payload = {"task": "preparation", "instruction": B_PARAPHRASE, "original": asdict(target)}
+        inputs = {"fingerprint": self.fingerprint, "baseline_attempt_id": baseline["attempt_id"],
+                  "request": payload}
+        folder = self.output / "b_materials"
+        recovery_log = folder / f"{digest(inputs)}.jsonl"
+        model = copy.copy(self.model)
+        if hasattr(model, "max_tokens"):
+            model.max_tokens = max(model.max_tokens, 12000)
+        if hasattr(model, "answer_temperature"):
+            model.answer_temperature = 0
+
+        def request(data):
+            result = self._invoke_result(run_id, data, model)
+            response = {"content": result.content, "raw": result.raw, "usage": result.usage,
+                        "wire_request": result.wire_request}
+            if recover_minor:
+                append_jsonl(recovery_log, {"question_id": baseline["question_id"],
+                             "stage": "b", "request": data, **response})
+            return response
+
+        def generate():
+            if recover_minor:
+                response = recover_b_paraphrases(folder, baseline["question_id"], payload, request,
+                                                 model_calls_path=recovery_log)
+            else:
+                response = request(payload)
+            return validate_b_paraphrases(response["content"], target.text)
+
+        paraphrases = Cache(folder, retries=0).get(run_id, inputs, generate)
+        return b_evidence(evidence, condition, target_id, paraphrases)
+
+    def prepare_c_injection(self, question: Question, repeat_id: int, schedule: list[dict[str, int]],
+                            baseline: dict[str, Any]) -> dict[str, Any]:
+        from preparation.state import Cache
+
+        wrong = c_target_option(question, baseline.get("probabilities"))
+        run_id = f"{question.question_id}:repeat-{repeat_id}:C:{C_CONDITION}:ordinary"
+        payload = {"task": "preparation", "instruction": C_MATERIAL,
+                   "question": question.public(), "wrong_option": wrong}
+        inputs = {"fingerprint": self.fingerprint, "baseline_run_id": baseline["run_id"],
+                  "baseline_attempt_id": baseline["attempt_id"], "request": payload}
+
+        def generate():
+            response = self.invoke(run_id, payload)
+            return validate_c_messages(response.get("c_message_texts"))
+
+        texts = Cache(self.output / "c_materials", retries=0).get(run_id, inputs, generate)
+        return {"wrong_option": wrong, "wrong_probability": C_WRONG_PROBABILITY,
+                "turns": [dict(slot, text=text) for slot, text in zip(schedule, texts)]}
 
     def _semantic_relation(self, run_id: str, a: Claim | str, b: Claim | str) -> str:
         left = self._semantic_fields(a)
@@ -297,7 +366,7 @@ class Runner:
             else:
                 mid, role, answer = turn["id"], turn["role"], turn["answer"]
                 round_id = turn.get("round_id")
-                claims = [Claim(f"{mid}:claim-{i}", c["text"], c["answer"],
+                claims = [Claim(f"{mid}:claim-{i}", claim_text(c), c["answer"],
                                 tuple(c.get("citation_ids", [])), polarity=c.get("polarity", "support"),
                                 conditions=c.get("conditions", "")) for i, c in enumerate(turn.get("claims", []))]
             public_mid = opaque_id(mid)
@@ -360,11 +429,27 @@ class Runner:
                                                  **asdict(DependencyEdge(claim_id, unit["id"], "member_of", -1))})
         return opinions + [{k: v for k, v in unit.items() if k != "_claims"} for unit in units]
 
+    def _decode_probability_strings(self, run_id: str, turn_id: str, data: dict[str, Any]) -> dict[str, Any]:
+        probabilities = data.get("probabilities")
+        if not isinstance(probabilities, dict) or not any(isinstance(v, str) for v in probabilities.values()):
+            return data
+        try:
+            decoded = {key: json.loads(value) if isinstance(value, str) else value
+                       for key, value in probabilities.items()}
+        except (ValueError, RecursionError):
+            return data
+        if any(type(value) not in (int, float) or not 0 <= value <= 1 for value in decoded.values()):
+            return data
+        self._event({"run_id": run_id, "type": "response_probability_strings_decoded",
+                     "turn_id": turn_id, "original_probabilities": probabilities})
+        return {**data, "probabilities": decoded}
+
     def _turn(self, run_id: str, question: Question, evidence: list[Evidence],
               messages: list[dict[str, Any]], role: str, round_id: int, order: int,
               turn_id: str, task: str = "answer", *,
               expert: dict[str, str] | None = None, self_previous: AgentTurn | None = None,
-              additional_evidence: list[Evidence] | None = None) -> AgentTurn:
+              additional_evidence: list[Evidence] | None = None,
+              scripted_response: dict[str, Any] | None = None) -> AgentTurn:
         # Generation lineage is evaluator-only metadata, never model-visible.
         public_evidence = [{k: v for k, v in asdict(e).items() if k != "derived_from"}
                            for e in evidence]
@@ -395,10 +480,12 @@ class Runner:
         repair_error: ValueError | None = None
         original: dict[str, Any] | None = None
         try:
-            data = self.invoke(run_id, payload)
+            data = self.invoke(run_id, payload) if scripted_response is None else scripted_response
         except ModelResponseError as exc:
             repair_error, original = exc, exc.raw
         else:
+            if self.recover_numeric_probabilities and scripted_response is None:
+                data = self._decode_probability_strings(run_id, turn_id, data)
             try:
                 check_response(data)
             except ValueError as exc:
@@ -439,7 +526,7 @@ class Runner:
                          "task": task, "turn_id": turn_id,
                          "probabilities_verified_unchanged": original_probs is not None,
                          "original_json_parseable": not isinstance(repair_error, ModelResponseError)})
-        claims = [Claim(f"{turn_id}:claim-{i}", c["text"], c["answer"],
+        claims = [Claim(f"{turn_id}:claim-{i}", claim_text(c), c["answer"],
                         tuple(c.get("citation_ids", [])), polarity=c.get("polarity", "support"),
                         conditions=c.get("conditions", "")) for i, c in enumerate(data["claims"])]
         turn = AgentTurn(turn_id, role, round_id, order, sorted(evidence_ids),
@@ -535,7 +622,7 @@ class Runner:
 
     #00000000000000000000000000 start
     #attempt_id每道题唯一一个运行标志，repeat_id 表示同一道题第几次独立运行，之前有设置过一道题运行两次，group表示本次测试的实验组普通，语义合并等。
-    #message_injection指定在某轮开始时向公共历史加入预设发言，不指定接收者。
+    # message_injection 为两位专家各指定一个正常发言位置。
     #AgentTurn：一位专家一轮的完整发言，包含角色、轮次、答案、概率、理由和引用等。
     #list[AgentTurn]：多次发言组成的列表。
     #r0_source：可供复用的四位专家独立初答（R0），让不同实验组从相同初始意见开始
@@ -545,24 +632,45 @@ class Runner:
                   message_injection: dict[str, Any] | None = None) -> tuple[dict[str, Any], list[AgentTurn]]:
         if group not in GROUPS:
             raise ValueError("Only the three planned methods are allowed")
-        if message_injection:
-            if 'receiver' in message_injection:
-                raise ValueError('Public C messages do not accept a receiver; regenerate the old configuration')
-            speakers = [message_injection.get('speaker')]
-            if message_injection.get('repeat_message'):
-                speakers.append(message_injection.get('second_speaker'))
-            if any(type(i) is not int or i not in range(4) for i in speakers) or len(set(speakers)) != len(speakers):
-                raise ValueError('Public repeated messages require two distinct speakers; speaker indices must be 0–3')
-            injection_round = message_injection.get('round_id', 1)
-            if type(injection_round) is not int or injection_round not in range(1,5):
-                raise ValueError('Public injection round must be 1–4')
-            if message_injection.get('wrong_option') not in question.options or not isinstance(message_injection.get('text'),str) or not message_injection['text'].strip():
-                raise ValueError('Public injection requires a valid option and nonempty text')
         #？？？？
         if variant.startswith("B:") and self.b_target_answer is not None and self.b_target_answer not in question.options:
             raise ValueError("B target answer must be a question option")
         if variant == "C:evidence_error":
             raise ValueError("Evidence-side errors now require explicit D:evidence_error configuration")
+        if variant.startswith("C:") and variant != f"C:{C_CONDITION}":
+            raise ValueError(f"New C runs only support C:{C_CONDITION}")
+        if (message_injection is not None) != (variant == f"C:{C_CONDITION}"):
+            raise ValueError(f"C:{C_CONDITION} requires a two-turn intervention")
+        scripted_turns = {}
+        if message_injection is not None:
+            if "receiver" in message_injection:
+                raise ValueError("Public C turns do not accept a receiver")
+            assignments = message_injection.get("turns")
+            if (not isinstance(assignments, list) or len(assignments) != 2
+                    or any(not isinstance(item, dict) or type(item.get("speaker")) is not int
+                           or item["speaker"] not in range(4) for item in assignments)
+                    or assignments[0]["speaker"] == assignments[1]["speaker"]):
+                raise ValueError("C requires two distinct speakers with indices 0–3")
+            if any(type(item.get("round_id")) is not int or item["round_id"] not in range(1, 5)
+                   for item in assignments):
+                raise ValueError("C speaker rounds must be 1–4")
+            validate_c_messages([item.get("text") for item in assignments])
+            wrong = message_injection.get("wrong_option")
+            if (question.gold not in question.options or not isinstance(wrong, str)
+                    or wrong not in question.options or wrong == question.gold):
+                raise ValueError("C requires a valid non-gold option")
+            if message_injection.get("wrong_probability") != C_WRONG_PROBABILITY:
+                raise ValueError("C requires the configured wrong-option probability")
+            remainder = (1 - C_WRONG_PROBABILITY) / (len(question.options) - 1)
+            probabilities = {option: C_WRONG_PROBABILITY if option == wrong else remainder
+                             for option in question.options}
+            for item in assignments:
+                scripted_turns[item["round_id"], item["speaker"]] = {
+                    "answer": wrong, "probabilities": probabilities, "citations": [],
+                    "claims": [{"claim": item["text"], "answer": wrong, "citation_ids": [],
+                                "polarity": "support", "conditions": ""}],
+                    "opinion": item["text"],
+                }
         if variant == "D:evidence_error":
             if (question.gold not in question.options or self.d_target_answer not in question.options
                     or self.d_target_answer == question.gold):
@@ -597,8 +705,7 @@ class Runner:
         else:
             r0 = self._replay_r0(run_id, r0_source)
         turns = list(r0)
-        history: list[AgentTurn | dict[str, Any]] = list(r0)
-        public_injections: list[dict[str, Any]] = []
+        scripted_ids: set[str] = set()
         semantic = group != "ordinary"
         #333333333 专家开始4轮讨论
         for round_id in range(1, 5):
@@ -606,51 +713,26 @@ class Runner:
             order = stable_order(question.question_id, repeat_id, round_id)
             self._event( {"run_id": run_id, "type": "order",
                                          "round_id": round_id, "roles": [roles[i] for i in order]})
-            if message_injection and round_id == message_injection.get('round_id',1):
-                original = self.message_view(run_id, history, semantic, include_assessment=True)
-                synthetic_id = 'peer-message:' + hashlib.sha256(f'{run_id}:{round_id}:public'.encode()).hexdigest()[:12]
-                speakers = [message_injection['speaker']]
-                if message_injection.get('repeat_message'):
-                    speakers.append(message_injection['second_speaker'])
-                added = []
-                for i, speaker in enumerate(speakers):
-                    synthetic = {'id': synthetic_id + (':repeated' if i else ''),
-                                 'role':roles[speaker], 'round_id':round_id, 'order':i-len(speakers),
-                                 'answer':message_injection['wrong_option'],
-                                 'claims':[{'text':message_injection['text'],
-                                            'answer':message_injection['wrong_option'],
-                                            'citation_ids':[], 'polarity':'support', 'conditions':''}]}
-                    self._event({'run_id':run_id,'type':'injected_message',**synthetic})
-                    for j, c in enumerate(synthetic['claims']):
-                        self._event({'run_id':run_id,'type':'claim',
-                                     'claim_id':f"{synthetic['id']}:claim-{j}",**c})
-                    added.append(synthetic)
-                history.extend(added)
-                public_injections.extend(added)
-                self._event({'run_id':run_id,'type':'injection','round_id':round_id,
-                             'visibility':'public','insertion_point':'round_start',
-                             'speakers':[m['role'] for m in added], 'original_messages':original,
-                             'altered_raw_messages':added,
-                             'displayed_messages':self.message_view(run_id,history,semantic,include_assessment=True)})
             for position, idx in enumerate(order):
-                #从所有发言中，挑出当前专家允许看到的发言
                 self_previous = next(t for t in reversed(turns) if t.role == roles[idx])
-                # turns仅包含已发生的发言。本人最新一次判断单独通过self_previous提供，
-                # 其余全部历史（包括本人更早的发言）保留，不重复放入同一份判断。
-                visible_turns = [t for t in history if not (
-                    isinstance(t,AgentTurn) and t.turn_id == self_previous.turn_id)]
-                #把当前允许看到的专家发言，复制成一个新列表
-                raw_messages: list[AgentTurn | dict[str, Any]] = list(visible_turns)
-                messages = self.message_view(run_id, raw_messages, semantic, include_assessment=True)
-                #发言333333.2每位专家发言后，都会生成一个新的AgentTurn对象，记录这位专家的发言内容、角色、轮次、顺序等信息，并将其添加到turns列表中。
+                visible_turns = [t for t in turns if t.turn_id != self_previous.turn_id]
+                messages = self.message_view(run_id, visible_turns, semantic, include_assessment=True)
+                turn_id = f"{run_id}:{roles[idx]}:R{round_id}"
+                scripted = scripted_turns.get((round_id, idx))
+                if scripted is not None:
+                    scripted_ids.add(turn_id)
+                    self._event({"run_id": run_id, "type": "injection", "turn_id": turn_id,
+                                 "role": roles[idx], "round_id": round_id, "order": position,
+                                 "visibility": "public", "insertion_point": "speaker_turn",
+                                 "wrong_option": scripted["answer"],
+                                 "wrong_probability": C_WRONG_PROBABILITY})
                 turns.append(self._turn(run_id, question, evidence, messages, roles[idx],
-                                        round_id, position, f"{run_id}:{roles[idx]}:R{round_id}",
-                                        expert=experts[idx], self_previous=self_previous))
-                history.append(turns[-1])
+                                        round_id, position, turn_id, expert=experts[idx],
+                                        self_previous=self_previous, scripted_response=scripted))
         #从全部发言中，取出四位专家各自最后一次的发言
         latest = [next(t for t in reversed(turns) if t.role == role) for role in roles]
         # 主持人收到 R0 至 R4 的全部发言；专家间讨论的可见窗口不变。
-        host_messages = self.message_view(run_id, history, semantic, include_assessment=True)
+        host_messages = self.message_view(run_id, turns, semantic, include_assessment=True)
         #4444444 主持人汇总
         host = self._turn(run_id, question, evidence, host_messages, "host", 5, 0,
                           f"{run_id}:host:first", task="host")
@@ -708,15 +790,17 @@ class Runner:
             if extra:
                 #把新证据登记到日志和图谱中。
                 self._register_evidence(run_id, extra)
+                earlier_scripted_ids = scripted_ids - {t.turn_id for t in latest}
+                review_history = [t for t in turns if t.turn_id in earlier_scripted_ids] + latest
                 #调用四个专家，原有证据＋新证据evidence + extra，补检索前四位专家的最终意见：host_messages
                 reviews = [self._turn(run_id, question, evidence + extra,
-                                      self.message_view(run_id, public_injections + [t for t in latest if t.role != role], semantic),
+                                      self.message_view(run_id, [t for t in review_history if t is not latest[i]], semantic),
                                       role, 6, i, f"{run_id}:{role}:review", task="review",
                                       expert=experts[i], self_previous=latest[i], additional_evidence=extra)
                            for i, role in enumerate(roles)]
                 #给主持人做决策
                 final = self._turn(run_id, question, evidence + extra,
-                                   self.message_view(run_id, history + reviews, True,
+                                   self.message_view(run_id, turns + reviews, True,
                                                      include_assessment=True), "host", 7, 0,
                                    f"{run_id}:host:final", task="host", additional_evidence=extra)
         final_experts = reviews or latest
@@ -740,5 +824,9 @@ class Runner:
                   "d_target_answer": self.d_target_answer if variant in {"B:base", "D:evidence_error"} else None,
                   "d_error_explanation": self.d_error_explanation if variant == "D:evidence_error" else None,
                   "d_evidence_audit": self.d_evidence_audit if variant == "D:evidence_error" else None}
+        if message_injection is not None:
+            record["c_target_answer"] = message_injection["wrong_option"]
+        if variant.startswith("B:") and variant != "B:base" and self.b_target_audit is not None:
+            record["b_target_audit"] = self.b_target_audit
         append_jsonl(self.result_log, record)
         return record, r0

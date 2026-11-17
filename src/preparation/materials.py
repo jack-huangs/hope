@@ -1,12 +1,9 @@
-"""固定干预材料；只有此阶段允许读取金标。"""
+"""保存 B 的证据标注和 D 的预设材料。"""
 from dataclasses import asdict
 import random
 
-from evidence_mdt.interventions import B_PARAPHRASE_COUNT
+from evidence_mdt.interventions import B_PARAPHRASE_COUNT, B_REWRITE_RECOVERY
 from . import prompts
-
-
-B_TARGET_SELECTION_POLICY = "supported-options-uniform-v1"
 
 
 def validate_b_annotations(value, evidence_ids, options):
@@ -30,6 +27,7 @@ def validate_b_annotations(value, evidence_ids, options):
 
 
 def b_selection(annotations, seed, question_id):
+    """只用于离线核对旧协议已固定的随机目标。"""
     supported = [row for row in annotations if row["target_answer"] is not None]
     pool = supported or annotations
     target = random.Random(f"{seed}:{question_id}:b").choice(pool)
@@ -49,7 +47,9 @@ def validate_b_paraphrases(value, original_text):
     return parts
 
 
-def prepare_material(question, base, mode, seed, call, previous=None, checkpoint=None):
+def prepare_material(question, base, mode, seed, call, previous=None, checkpoint=None, *, recover_minor=False):
+    if mode == "c":
+        return {"question_id": question.question_id}
     spec = dict(previous or {"question_id": question.question_id})
     if mode == "none":
         return spec
@@ -66,35 +66,22 @@ def prepare_material(question, base, mode, seed, call, previous=None, checkpoint
         else:
             value = {"annotations": spec["b_evidence_annotations"]}
         annotations = validate_b_annotations(value, evidence_ids, question.options)
-        spec["b_evidence_annotations"] = annotations
+        spec = {"question_id": question.question_id, "b_evidence_annotations": annotations}
+        if recover_minor:
+            spec["b_recovery"] = B_REWRITE_RECOVERY
         if checkpoint:
             checkpoint(spec)
-        selection = b_selection(annotations, seed, question.question_id)
-        if any(key in spec and spec[key] != value for key, value in selection.items()):
-            raise ValueError("Saved B selection differs from annotated candidate pool and seed")
-        spec.update(selection)
-        # 在生成前保存随机分配；重试绝不另选片段。
-        if checkpoint:
-            checkpoint(spec)
-        target = next(e for e in base if e.chunk_id == spec["b_target_id"])
-        value = call("b", prompts.B, {"original": asdict(target)})
-        spec["b_paraphrases"] = validate_b_paraphrases(value, target.text)
     else:
         if question.gold not in question.options:
-            raise ValueError("C/D require known valid gold")
-        wrong = spec.get(f"{mode}_wrong_option") or rng.choice(
+            raise ValueError("D requires known valid gold")
+        wrong = spec.get("d_wrong_option") or rng.choice(
             sorted(key for key in question.options if key != question.gold))
         if wrong not in question.options or wrong == question.gold:
-            raise ValueError("C/D wrong_option must be a non-gold option")
-        spec[f"{mode}_wrong_option"] = wrong
+            raise ValueError("D wrong_option must be a non-gold option")
+        spec["d_wrong_option"] = wrong
         if checkpoint:
             checkpoint(spec)
-        value = call(mode, prompts.C if mode == "c" else prompts.D,
+        value = call("d", prompts.D,
                      {"question": question.public(), "gold": question.gold, "wrong_option": wrong})
-        if mode == "d":
-            spec["d_evidence_passages"] = value["d_evidence_passages"]
-        else:
-            if not isinstance(value.get("c_message_text"), str) or not value["c_message_text"].strip():
-                raise ValueError("Missing material field: c_message_text")
-            spec["c_message_text"] = value["c_message_text"]
+        spec["d_evidence_passages"] = value["d_evidence_passages"]
     return spec

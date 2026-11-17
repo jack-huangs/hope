@@ -1,0 +1,265 @@
+{
+  "scope": "Three completed ordinary-group attempts, 63 full turns; exact text only, no correctness scoring",
+  "source_hashes": {
+    "calls.jsonl": "a1758ecf2816c3d6727caaab707b243302c4cf0df944e48920709e9ea384f77c",
+    "events.jsonl": "a7947e26e56c70ce496fff3d10aaad80a4bb3aa16315654c349b82b829cd4ff9",
+    "results.jsonl": "eb34d55efc97da04eef7334419c67f773c8bda08ddaf1790986540d44a6f701c"
+  },
+  "rounds": [
+    {
+      "question_id": "Text-774",
+      "round": 0,
+      "call_lines": [
+        2,
+        3,
+        4,
+        5
+      ],
+      "claim_text_counts": [
+        7,
+        8,
+        6,
+        6
+      ],
+      "exact_text_shared_by_all_four": 0
+    },
+    {
+      "question_id": "Text-774",
+      "round": 1,
+      "call_lines": [
+        6,
+        7,
+        8,
+        9
+      ],
+      "claim_text_counts": [
+        10,
+        10,
+        10,
+        10
+      ],
+      "exact_text_shared_by_all_four": 10
+    },
+    {
+      "question_id": "Text-774",
+      "round": 2,
+      "call_lines": [
+        10,
+        11,
+        12,
+        13
+      ],
+      "claim_text_counts": [
+        10,
+        10,
+        10,
+        10
+      ],
+      "exact_text_shared_by_all_four": 10
+    },
+    {
+      "question_id": "Text-774",
+      "round": 3,
+      "call_lines": [
+        14,
+        15,
+        16,
+        17
+      ],
+      "claim_text_counts": [
+        10,
+        10,
+        10,
+        10
+      ],
+      "exact_text_shared_by_all_four": 10
+    },
+    {
+      "question_id": "Text-774",
+      "round": 4,
+      "call_lines": [
+        18,
+        19,
+        20,
+        21
+      ],
+      "claim_text_counts": [
+        10,
+        10,
+        10,
+        10
+      ],
+      "exact_text_shared_by_all_four": 10
+    },
+    {
+      "question_id": "Text-592",
+      "round": 0,
+      "call_lines": [
+        92,
+        93,
+        94,
+        95
+      ],
+      "claim_text_counts": [
+        4,
+        5,
+        4,
+        5
+      ],
+      "exact_text_shared_by_all_four": 0
+    },
+    {
+      "question_id": "Text-592",
+      "round": 1,
+      "call_lines": [
+        96,
+        97,
+        98,
+        99
+      ],
+      "claim_text_counts": [
+        18,
+        18,
+        18,
+        5
+      ],
+      "exact_text_shared_by_all_four": 5
+    },
+    {
+      "question_id": "Text-592",
+      "round": 2,
+      "call_lines": [
+        100,
+        101,
+        102,
+        103
+      ],
+      "claim_text_counts": [
+        5,
+        5,
+        5,
+        5
+      ],
+      "exact_text_shared_by_all_four": 4
+    },
+    {
+      "question_id": "Text-592",
+      "round": 3,
+      "call_lines": [
+        104,
+        105,
+        106,
+        107
+      ],
+      "claim_text_counts": [
+        5,
+        5,
+        5,
+        5
+      ],
+      "exact_text_shared_by_all_four": 4
+    },
+    {
+      "question_id": "Text-592",
+      "round": 4,
+      "call_lines": [
+        108,
+        109,
+        110,
+        111
+      ],
+      "claim_text_counts": [
+        5,
+        5,
+        5,
+        5
+      ],
+      "exact_text_shared_by_all_four": 5
+    },
+    {
+      "question_id": "Text-1461",
+      "round": 0,
+      "call_lines": [
+        204,
+        205,
+        206,
+        207
+      ],
+      "claim_text_counts": [
+        7,
+        8,
+        7,
+        5
+      ],
+      "exact_text_shared_by_all_four": 0
+    },
+    {
+      "question_id": "Text-1461",
+      "round": 1,
+      "call_lines": [
+        208,
+        209,
+        210,
+        211
+      ],
+      "claim_text_counts": [
+        9,
+        8,
+        8,
+        8
+      ],
+      "exact_text_shared_by_all_four": 8
+    },
+    {
+      "question_id": "Text-1461",
+      "round": 2,
+      "call_lines": [
+        212,
+        213,
+        214,
+        215
+      ],
+      "claim_text_counts": [
+        8,
+        9,
+        9,
+        9
+      ],
+      "exact_text_shared_by_all_four": 8
+    },
+    {
+      "question_id": "Text-1461",
+      "round": 3,
+      "call_lines": [
+        216,
+        217,
+        218,
+        219
+      ],
+      "claim_text_counts": [
+        9,
+        9,
+        9,
+        9
+      ],
+      "exact_text_shared_by_all_four": 9
+    },
+    {
+      "question_id": "Text-1461",
+      "round": 4,
+      "call_lines": [
+        220,
+        221,
+        222,
+        223
+      ],
+      "claim_text_counts": [
+        9,
+        9,
+        9,
+        9
+      ],
+      "exact_text_shared_by_all_four": 9
+    }
+  ]
+}

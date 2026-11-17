@@ -116,6 +116,9 @@
     choose(id){const n=this.nodes.get(id);if(!n)return;this.selected=id;this.highlight();const d=this.detail;d.replaceChildren();
       const header=append(d,'div',null,'graph-detail-header');const titles=append(header,'div');append(titles,'p',kindNames[n.kind],'eyebrow');append(titles,'h3',n.kind==='turn'?`${roleText(n.role)} · ${phaseText(n)}`:n.label||kindNames[n.kind]);const actions=append(header,'div',null,'header-actions');btn(actions,'以此为中心追溯',()=>{this.mode='focus';this.focus=id;this.modeSelect.value='focus';this.redraw();this.choose(id);this.viewport.scrollIntoView({block:'start',behavior:'smooth'})});if(n.call_line)btn(actions,'查看对应模型对话',()=>this.onCall(n.call_line));
       if(n.answer!==undefined&&n.answer!==null){const answer=append(d,'div',null,'graph-answer');append(answer,'strong','选择 '+n.answer);if(n.data.probabilities)append(answer,'span',Object.entries(n.data.probabilities).map(([k,v])=>`${k} ${Number.isFinite(Number(v))?(Number(v)*100).toFixed(1)+'%':v}`).join('　'))}
+      if(n.data.scripted)append(d,'p','C 预设错误发言：占用专家当轮正式位置，不是一次真实模型调用。后续历史和本人上一轮判断包含此发言。','graph-warning');
+      if(n.data.b_repeat_target)append(d,'p','B 重复或改写的原始目标证据。','graph-warning');
+      if(n.data.artificial_evidence){append(d,'p','D 人工错误证据；下方错误说明仅供事后审计。','graph-warning');append(d,'p',n.data.intervention_audit?.error_explanation,'graph-full-text')}
       if(n.text)append(d,'p',n.text,'graph-full-text');
       if(n.data.conditions)append(d,'p','适用条件：'+n.data.conditions,'graph-condition');
       if(n.data.polarity)append(d,'p','观点立场：'+(polarities[n.data.polarity]||n.data.polarity),'graph-condition');

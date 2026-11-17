@@ -1,0 +1,18 @@
+{
+  "calls": 1973,
+  "task_recruit": 20,
+  "wire_requests_verified": 1973,
+  "input_characters": 169782905,
+  "response_characters": 9958813,
+  "task_answer": 1843,
+  "task_host": 100,
+  "successful_turns": 2100,
+  "turn_payload_in_saved_calls_verified": 1940,
+  "validated_citations": 14503,
+  "host_full_20_assessments_verified": 100,
+  "replayed_R0_turns": 160,
+  "task_repair": 10,
+  "raw_json_parse_failures": 1,
+  "actual_system_prompts_match_frozen_source": 1973,
+  "c_full_replay_and_injection_timing_verified_cases": 20
+}

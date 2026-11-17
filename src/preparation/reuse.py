@@ -53,7 +53,8 @@ def reuse_frozen(source, output, questions, state, mode, seed, call_for, checkpo
             def save_spec(spec):
                 row["spec"] = spec
                 checkpoint()
-            row["spec"] = prepare_material(question, base, mode, seed, call_for(question), row.get("spec"), save_spec)
+            row["spec"] = prepare_material(question, base, mode, seed, call_for(question), row.get("spec"),
+                                           save_spec, recover_minor="b_recovery" in state["config"])
             row["status"] = "ready"
             row.pop("error", None)
         except Exception as exc:

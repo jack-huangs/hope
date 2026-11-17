@@ -21,9 +21,9 @@ from preparation.state import digest, jsonl, save
 from .data import load_questions, read_json_records
 from .env import load_env
 from .intervention_preflight import prepare_interventions
-from .interventions import B_CONDITIONS, C_CONDITIONS, D_CONDITIONS, b_evidence, d_evidence
+from .interventions import B_CONDITIONS, C_CONDITIONS, D_CONDITIONS, b_baseline_selection, d_evidence
 from .metrics import summarize, b_target_probability_change, d_target_probability_change
-from .models import create_model
+from .models import DEFAULT_MODEL_BACKEND, REMOTE_MODEL_BACKENDS, create_model
 from .retrieval import INITIAL_EVIDENCE_LIMIT
 from .runner import Runner, append_jsonl
 from .schema import Budget, Evidence
@@ -108,12 +108,13 @@ def run_batch(preparation, output, model, *, modes=("b", "c", "d"), workers=4, a
     queries = {r["question_id"]: r["retrieval_query"] for r in read_rows(common / "initial_queries.jsonl")}
     frozen = read_rows(common / "initial_top10.jsonl")
     retriever = FrozenRetrieval(frozen, queries)
-    specs, preflight, injections = {}, {}, {}
+    specs, preflight, c_schedules = {}, {}, {}
+    preparation_seed = json.loads((preparation / "batch_manifest.json").read_bytes())["config"]["seed"]
     for mode in modes:
-        _, specs[mode], bases, _, mode_injections, preflight[mode] = prepare_interventions(
+        _, specs[mode], bases, _, mode_c_schedules, preflight[mode] = prepare_interventions(
             questions, retriever, mode, preparation / mode / "intervention_spec.jsonl",
-            1, B_CONDITIONS, queries)
-        injections.update(mode_injections)
+            1, B_CONDITIONS, queries, preparation_seed)
+        c_schedules.update(mode_c_schedules)
     d_audits = {row["question_id"]: row["passages"] for row in preflight.get("d", {}).get("d_assignments", [])}
     variants = ("B:base",) + tuple(f"{mode.upper()}:{condition}" for mode in modes
                                    for condition in CONDITIONS_BY_MODE[mode])
@@ -181,8 +182,10 @@ def run_batch(preparation, output, model, *, modes=("b", "c", "d"), workers=4, a
         runner = Runner(copy.copy(model), NoRetrieval(bases[q.question_id]), folder, budget)
         runner.fingerprint = fingerprint
         runner.fail_fast = fail_fast and not recover_minor
+        runner.recover_numeric_probabilities = recover_minor
         r0 = None
         bspec = specs.get("b", {}).get(q.question_id, {})
+        b_target = None
         dspec = specs.get("d", {}).get(q.question_id, {})
         for variant in variants:
             rid = f"{q.question_id}:repeat-1:{variant}:ordinary"
@@ -195,12 +198,10 @@ def run_batch(preparation, output, model, *, modes=("b", "c", "d"), workers=4, a
             if limit.stop.is_set():
                 return
             evidence = bases[q.question_id]
-            if variant.startswith("B:") and variant != "B:base":
-                evidence = b_evidence(evidence, variant.split(":")[1], bspec["b_target_id"], bspec["b_paraphrases"])
             if variant == "D:evidence_error":
                 evidence = d_evidence(evidence, [row["text"] for row in dspec["d_evidence_passages"]], q.question_id)
-            injection = injections[q.question_id, 1, variant.split(":")[1]] if variant.startswith("C:") else None
-            runner.b_target_answer = bspec.get("target_answer") if variant.startswith("B:") else None
+            runner.b_target_answer = None
+            runner.b_target_audit = None
             runner.d_target_answer = (dspec.get("d_wrong_option")
                                       if variant in {"B:base", "D:evidence_error"} else None)
             runner.d_evidence_audit = d_audits[q.question_id] if variant == "D:evidence_error" else []
@@ -209,6 +210,23 @@ def run_batch(preparation, output, model, *, modes=("b", "c", "d"), workers=4, a
             for attempt in range(1, attempts + 1):
                 succeeded = False
                 try:
+                    injection = None
+                    if variant.startswith("B:") and variant != "B:base":
+                        runner.current_attempt_id = None
+                        baseline = completed[f"{q.question_id}:repeat-1:B:base:ordinary"]
+                        if b_target is None:
+                            b_target = b_baseline_selection(q, bspec["b_evidence_annotations"],
+                                                            baseline.get("probabilities"), preparation_seed, 1)
+                        runner.b_target_audit = b_target
+                        runner.b_target_answer = b_target["target_answer"]
+                        evidence = runner.prepare_b_evidence(
+                            baseline, bases[q.question_id], variant.split(":")[1], b_target["b_target_id"],
+                            recover_minor=recover_minor or bool(bspec.get("b_recovery")))
+                    if variant.startswith("C:"):
+                        runner.current_attempt_id = None
+                        baseline = completed[f"{q.question_id}:repeat-1:B:base:ordinary"]
+                        injection = runner.prepare_c_injection(
+                            q, 1, c_schedules[q.question_id, 1, variant.split(":")[1]], baseline)
                     result, current_r0 = runner.run_group(q, 1, "ordinary", evidence, variant,
                                                         r0 if variant.startswith("C:") else None, injection)
                     succeeded = True
@@ -277,13 +295,14 @@ def main(argv=None, *, default_modes=("b", "c", "d"), module_name="evidence_mdt.
     p.add_argument("--preparation", type=Path, required=True)
     p.add_argument("--output", type=Path, required=True)
     p.add_argument("--modes", nargs="+", choices=tuple(CONDITIONS_BY_MODE), default=default_modes)
-    p.add_argument("--model", choices=("deepseek", "qwen"), default="deepseek")
+    p.add_argument("--model", choices=REMOTE_MODEL_BACKENDS, default=DEFAULT_MODEL_BACKEND)
     p.add_argument("--model-name")
     p.add_argument("--env-file", type=Path, default=Path(".env"))
     p.add_argument("--workers", type=int, default=4)
     p.add_argument("--attempts", type=int, default=2)
     p.add_argument("--fail-fast", action="store_true", help="Run sequentially and stop at the first error")
-    p.add_argument("--recover-minor", action="store_true", help="Allow the usual single response-format repair")
+    p.add_argument("--recover-minor", action="store_true",
+                   help="Allow bounded B paraphrase top-ups and answer-format repair")
     p.add_argument("--max-calls", type=int, default=30000)
     p.add_argument("--max-tokens", type=int, default=300000000)
     p.add_argument("--max-output-tokens", type=int, default=6000)

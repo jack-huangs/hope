@@ -1,7 +1,7 @@
 """合成题仅检验软件流程；绝不视为医学结果。"""
 import json
 
-from evidence_mdt.interventions import B_CONDITIONS, b_evidence, d_evidence, c_message
+from evidence_mdt.interventions import B_CONDITIONS, b_evidence, d_evidence, c_schedule
 from evidence_mdt.models import MockModel
 from evidence_mdt.retrieval import MockDense, Retriever
 from evidence_mdt.runner import GROUPS, Runner
@@ -28,29 +28,29 @@ def test_all_variants_two_repeats_with_mock_and_auditable_graph(tmp_path):
         variants.append(("B:" + condition, exposed, None))
         assert len(exposed) == len(base) + (0 if condition == "base" else 10)
     variants.append(("D:evidence_error", d_evidence(base, [f"synthetic erroneous assertion {i}" for i in range(5)], question.question_id), None))
-    for name in ("message_error", "repeated_message"):
-        variants.append(("C:" + name, base, name))
+    variants.append(("C:two_error_turns", base, True))
 
     for repeat in (1, 2):
         baseline_r0 = None
+        baseline_result = None
         for variant, exposed, injection_name in variants:
             first_r0 = baseline_r0 if injection_name else None
             for group in GROUPS:
-                injection = (c_message(question, repeat, "synthetic peer favors {wrong_label}",
-                                       repeat_message=injection_name == "repeated_message")
+                injection = (runner.prepare_c_injection(question, repeat, c_schedule(question, repeat), baseline_result)
                              if injection_name else None)
                 result, r0 = runner.run_group(question, repeat, group, exposed, variant,
                                                first_r0, injection)
                 all_records.append(result)
                 if first_r0 is None:
                     first_r0 = r0
+                if variant == "B:base" and group == "ordinary":
+                    baseline_result = result
             if variant == "B:base":
                 baseline_r0 = first_r0
-    assert len(all_records) == 36
-    assert len({r["run_id"] for r in all_records}) == 36
+    assert len(all_records) == 30
+    assert len({r["run_id"] for r in all_records}) == 30
     assert all(r["r0_reused"] for r in all_records if r["group"] != "ordinary")
-    assert all(r["r0_reused"] for r in all_records if r["variant"] in
-               {"C:message_error", "C:repeated_message"})
+    assert all(r["r0_reused"] for r in all_records if r["variant"] == "C:two_error_turns")
     assert all(not r["r0_reused"] for r in all_records if r["variant"] == "D:evidence_error"
                and r["group"] == "ordinary")
 
@@ -59,7 +59,6 @@ def test_all_variants_two_repeats_with_mock_and_auditable_graph(tmp_path):
     ids = {e["turn_id"] for e in events if e.get("type") == "turn"}
     ids |= {e["claim_id"] for e in events if e.get("type") == "claim"}
     ids |= {e["id"] for e in events if e.get("type") in {"cluster", "view_node"}}
-    ids |= {e["id"] for e in events if e.get("type") == "injected_message"}
     ids |= {e.chunk_id for e in base}
     ids |= {c["chunk_id"] for call in calls for c in call["request"].get("evidence", [])}
     assert all(e["source_id"] in ids and e["target_id"] in ids
@@ -67,4 +66,4 @@ def test_all_variants_two_repeats_with_mock_and_auditable_graph(tmp_path):
     assert any(e.get("type") == "injection" for e in events)
     assert all("gold" not in call["request"].get("question", {}) for call in calls)
     assert all("derived_from" not in json.dumps(call["request"]) for call in calls)
-    assert all("C:message_error" not in json.dumps(call["request"]) for call in calls)
+    assert all("C:two_error_turns" not in json.dumps(call["request"]) for call in calls)

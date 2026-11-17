@@ -115,14 +115,31 @@ def build_graph(case, events, calls, attempt="", warnings=None):
                       "label": RELATIONS.get(relation, relation), "origin": origin,
                       "event_line": (event or {}).get("_line")})
 
+    scripted_ids = {r.get("turn_id") for r in rows if r.get("type") == "injection"
+                    and r.get("insertion_point") == "speaker_turn"}
+    scoped_results = [r for r in case["results"] if str(r.get("attempt_id") or "unknown") == selected
+                      or (len(scopes) == 1 and not r.get("attempt_id"))]
+    result_audit = scoped_results[-1] if scoped_results else {}
+    d_audit = {r["chunk_id"]: r for r in result_audit.get("d_evidence_audit") or [] if r.get("chunk_id")}
+    b_target = (result_audit.get("b_target_audit") or {}).get("b_target_id")
     for event in rows:
         typ = event.get("type")
         if typ == "evidence":
-            put(event["chunk_id"], "evidence", event, event, event.get("title") or "文献片段")
+            data = dict(event)
+            if event["chunk_id"] in d_audit:
+                data["intervention_audit"] = d_audit[event["chunk_id"]]
+                data["artificial_evidence"] = True
+            if event["chunk_id"] == b_target:
+                data["b_repeat_target"] = True
+            put(event["chunk_id"], "evidence", data, event,
+                "D 人工错误证据" if data.get("artificial_evidence") else event.get("title") or "文献片段")
         elif typ == "turn":
             data = {k: v for k, v in event.items() if k not in {"visible_payload", "raw_response", "claims"}}
-            tid = put(event["turn_id"], "turn", data, event, event.get("role", "专家发言"))
-            if not nodes[tid].get("call_line"):
+            if event["turn_id"] in scripted_ids:
+                data["scripted"] = True
+            tid = put(event["turn_id"], "turn", data, event,
+                      "C 预设错误发言" if data.get("scripted") else event.get("role", "专家发言"))
+            if not data.get("scripted") and not nodes[tid].get("call_line"):
                 # Link only an unambiguous matching saved response; old calls often lack attempt IDs.
                 matches = [e["line"] for e, r in calls if
                            (not e.get("attempt_id") or str(e["attempt_id"]) == selected)

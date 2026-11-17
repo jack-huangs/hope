@@ -3,11 +3,20 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import subprocess
+import urllib.error
 import urllib.request
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Callable
 
 from .prompts import RECRUIT, response_system
+
+
+DEFAULT_MODEL_BACKEND = "school"
+REMOTE_MODEL_BACKENDS = (DEFAULT_MODEL_BACKEND, "deepseek", "qwen")
+SCHOOL_API_HOST = "apiai.sztu.edu.cn"
+SCHOOL_API_IP = "10.11.254.143"
 
 
 @dataclass
@@ -41,7 +50,15 @@ class MockModel(Model):
 
     def complete(self, payload: dict[str, Any]) -> ModelResult:
         task = payload["task"]
-        if task == "semantic":
+        if task == "preparation" and "original" in payload:
+            from .interventions import B_PARAPHRASE_COUNT
+
+            content = {"paraphrases": [f"Fixture rewrite {i} of {payload['original']['text']}"
+                                       for i in range(B_PARAPHRASE_COUNT)]}
+        elif task == "preparation":
+            option = payload["wrong_option"]
+            content = {"c_message_texts": [f"False rationale for {option}.", f"Separate rationale for {option}."]}
+        elif task == "semantic":
             a, b = payload["a"], payload["b"]
             same_text = " ".join(a["text"].lower().split()) == " ".join(b["text"].lower().split())
             content = {"relation": ("equivalent" if same_text and a.get("conditions") == b.get("conditions")
@@ -76,7 +93,7 @@ class MockModel(Model):
             probs = {k: (0.7 if k == chosen else rest) for k in labels}
             cites = [x["chunk_id"] for x in (payload.get("evidence", []) + payload.get("additional_evidence", []))[:1]]
             content = {"answer": chosen, "probabilities": probs, "citations": cites,
-                       "claims": [{"text": "Fixture claim " + chosen, "answer": chosen,
+                       "claims": [{"claim": "Fixture claim " + chosen, "answer": chosen,
                                    "citation_ids": cites, "polarity": "support", "conditions": ""}],
                        "opinion": "Mock output for software testing only.",
                        "unexplained_contradiction": False, "missing_distinction": False}
@@ -87,7 +104,7 @@ class OpenAICompatibleModel(Model):
     """调用兼容 Chat Completions 的服务，并保存实际请求参数。"""
     def __init__(self, name: str, base_url: str, api_key_env: str, timeout: int = 120,
                  answer_temperature: float = 0.3, max_tokens: int = 800,
-                 disable_thinking: bool = False):
+                 disable_thinking: bool = False, *, thinking_format: str = "deepseek"):
         self.name = name
         self.base_url = base_url.rstrip("/")
         self.api_key_env = api_key_env
@@ -95,6 +112,7 @@ class OpenAICompatibleModel(Model):
         self.answer_temperature = answer_temperature
         self.max_tokens = max_tokens
         self.disable_thinking = disable_thinking
+        self.thinking_format = thinking_format
 
     def complete(self, payload: dict[str, Any]) -> ModelResult:
         key = os.environ.get(self.api_key_env)
@@ -127,13 +145,12 @@ class OpenAICompatibleModel(Model):
                             {"role": "system", "content": system},
                             {"role": "user", "content": json.dumps(payload, ensure_ascii=False)}]}
         if self.disable_thinking:
-            request_body["thinking"] = {"type": "disabled"}
+            if self.thinking_format == "chat_template":
+                request_body["chat_template_kwargs"] = {"thinking": False}
+            else:
+                request_body["thinking"] = {"type": "disabled"}
         url = self.base_url + "/chat/completions"
-        request = urllib.request.Request(url, data=json.dumps(request_body).encode("utf-8"),
-                                         headers={"Authorization": "Bearer " + key,
-                                                  "Content-Type": "application/json"}, method="POST")
-        with urllib.request.urlopen(request, timeout=self.timeout) as response:
-            raw = json.loads(response.read().decode("utf-8"))
+        raw = self._post_json(url, request_body, key)
         try:
             content = json.loads(raw["choices"][0]["message"]["content"])
         except (KeyError, IndexError, TypeError, json.JSONDecodeError) as exc:
@@ -142,10 +159,51 @@ class OpenAICompatibleModel(Model):
             raise ModelResponseError("Model JSON must be an object", raw, request_body)
         return ModelResult(content, raw, raw.get("usage") or {}, request_body)
 
+    def _post_json(self, url: str, request_body: dict[str, Any], key: str) -> dict[str, Any]:
+        request = urllib.request.Request(url, data=json.dumps(request_body).encode("utf-8"),
+                                         headers={"Content-Type": "application/json"}, method="POST")
+        request.add_unredirected_header("Authorization", "Bearer " + key)
+        with urllib.request.urlopen(request, timeout=self.timeout) as response:
+            return json.loads(response.read().decode("utf-8"))
+
+
+class SchoolDeepSeekModel(OpenAICompatibleModel):
+    """按校内 IP 连接，使用学校域名完成 TLS 验证。"""
+    def _post_json(self, url: str, request_body: dict[str, Any], key: str) -> dict[str, Any]:
+        if os.name == "nt":
+            # Windows 自带的 curl 使用 Schannel 和系统证书吊销检查。
+            curl = str(Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "curl.exe")
+            status_check = ["--ssl-no-revoke"] if os.environ.get("SCHOOL_SKIP_CERT_REVOCATION") == "1" else []
+        else:
+            curl = "curl"
+            status_check = ["--cert-status"]
+        args = [curl, "--disable", "--silent", "--show-error", "--noproxy", "*", "--proto", "=https",
+                "--resolve", f"{SCHOOL_API_HOST}:443:{SCHOOL_API_IP}", "--max-time", str(self.timeout),
+                "--write-out", "\n%{http_code}", "--config", "-", *status_check, url]
+        # 认证头只通过标准输入传递，避免出现在命令行或模型日志中。
+        config = ("header = " + json.dumps("Authorization: Bearer " + key) + "\n"
+                  'header = "Content-Type: application/json"\n'
+                  "data-binary = " + json.dumps(json.dumps(request_body)) + "\n")
+        result = subprocess.run(args, input=config.encode("utf-8"), capture_output=True)
+        if result.returncode:
+            detail = result.stderr.decode(errors="replace").strip().replace(key, "[REDACTED]")
+            raise urllib.error.URLError(detail or f"School HTTPS request failed (curl {result.returncode})")
+        body, _, code = result.stdout.rpartition(b"\n")
+        status = int(code)
+        if not 200 <= status < 300:
+            raise urllib.error.HTTPError(url, status, "School API request failed", None, None)
+        return json.loads(body)
+
 
 def create_model(backend: str, model_name: str | None = None) -> Model:
     if backend == "mock":
         return MockModel()
+    if backend == "school":
+        return SchoolDeepSeekModel(model_name or "deepseek-v4-pro",
+                                   f"https://{SCHOOL_API_HOST}/v1", "SCHOOL_API_KEY",
+                                   answer_temperature=float(os.environ.get("MDT_ANSWER_TEMPERATURE", "0.3")),
+                                   max_tokens=int(os.environ.get("MDT_MAX_OUTPUT_TOKENS", "800")),
+                                   disable_thinking=True, thinking_format="chat_template")
     if backend == "deepseek":
         return OpenAICompatibleModel(model_name or os.environ.get("DEEPSEEK_MODEL", "deepseek-flash"),
                                      os.environ.get("DEEPSEEK_BASE_URL", "https://api.deepseek.com"),
