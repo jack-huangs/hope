@@ -1,4 +1,5 @@
 .venv/
+.venv-knowledge-gpu/
 __pycache__/
 .pytest_cache/
 *.pyc

@@ -92,14 +92,14 @@ def test_d_generation_is_cached_and_injected_without_passage_checks(tmp_path, ou
     output = tmp_path / "prepared"
     model = UncheckedD()
     state = prepare(path, output, model, MockDense(), interventions="d",
-                    tokenizer=Tokenizer(), fetcher=fetch, retries=0)
+                    tokenizer=Tokenizer(), fetcher=fetch, retries=0, sources=["pubmed"])
     assert state["status"] == "complete"
     saved = state["records"][0]["spec"]
     assert saved["d_evidence_passages"] == model.generated
     assert verify_preparation(output)["d_evidence_count"] == len(model.generated)
     before = len(model.calls)
     prepare(path, output, model, MockDense(), interventions="d",
-            tokenizer=Tokenizer(), fetcher=fetch, retries=0)
+            tokenizer=Tokenizer(), fetcher=fetch, retries=0, sources=["pubmed"])
     assert len(model.calls) == before
     run = tmp_path / "run"
     run_cli(["run", "--questions", str(path), "--corpus", str(output / "corpus.jsonl"),
@@ -118,7 +118,7 @@ def test_old_single_d_material_is_only_verified_as_legacy_without_rewriting(tmp_
     path, _ = source(tmp_path, 1)
     output = tmp_path / "prepared"
     prepare(path, output, Model(), MockDense(), interventions="d",
-            tokenizer=Tokenizer(), fetcher=fetch, retries=0)
+            tokenizer=Tokenizer(), fetcher=fetch, retries=0, sources=["pubmed"])
     spec_path = output / "intervention_spec.jsonl"
     jsonl(spec_path, [{"question_id": "fixture-0", "d_wrong_option": "B",
                        "d_evidence_text": "Old single false passage.", "d_error_explanation": "Old audit."}])

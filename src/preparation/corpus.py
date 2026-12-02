@@ -166,6 +166,7 @@ def fetch_pubmed(query, cache, max_records=8, timeout=60):
     fetched_at = datetime.now(timezone.utc).isoformat()
     found = set()
     record_types = {}
+    metadata = {}
     for kind, document in pubmed_records(ET.fromstring(fetched["raw"])):
         pmid = document.findtext("PMID")
         if pmid:
@@ -181,6 +182,19 @@ def fetch_pubmed(query, cache, max_records=8, timeout=60):
         title = "".join(title_node.itertext()) if title_node is not None else ""
         text = " ".join("".join(n.itertext()) for n in content.findall("Abstract/AbstractText"))
         if pmid and text.strip():
+            nbk = next((node.text for node in document.findall("ArticleIdList/ArticleId")
+                        if node.get("IdType") == "bookaccession" and node.text), None)
+            metadata[f"PMID:{pmid}:abstract"] = {
+                "source_type": "pubmed", "record_type": kind, "pmid": pmid, "nbk_id": nbk,
+                "canonical_document_id": nbk or f"PMID:{pmid}",
+                "aliases": [f"PMID:{pmid}"] + ([nbk] if nbk else []),
+                "url": f"https://pubmed.ncbi.nlm.nih.gov/{pmid}/"}
+            book_node = content.find("Book/BookTitle") if kind == "book_article" else None
+            book_title = "".join(book_node.itertext()) if book_node is not None else ""
+            metadata[f"PMID:{pmid}:abstract"]["book_title"] = book_title
+            if "statpearls" in book_title.casefold():
+                metadata[f"PMID:{pmid}:abstract"]["aliases"].append(
+                    "statpearls-title:" + digest(" ".join(title.casefold().split())))
             rows.append({"chunk_id":f"PMID:{pmid}:abstract", "document_id":f"PMID:{pmid}",
                          "text":text, "title":title, "source":f"https://pubmed.ncbi.nlm.nih.gov/{pmid}/",
                          "position":"book_abstract" if kind == "book_article" else "abstract",
@@ -190,7 +204,7 @@ def fetch_pubmed(query, cache, max_records=8, timeout=60):
     if missing:
         raise ValueError("EFetch omitted requested PMIDs: " + ",".join(sorted(missing)))
     return {"status":"ok" if rows else "no_abstracts", "ids":ids, "evidence":rows,
-            "record_types": record_types,
+            "record_types": record_types, "metadata": metadata,
             "without_abstract": sorted(found - {r["document_id"].split(":")[1] for r in rows})}
 
 

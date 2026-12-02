@@ -61,7 +61,7 @@ def test_complete_and_cli_preflight(tmp_path, mode):
     path, questions = source(tmp_path)
     model, dense = Model(), MockDense()
     output = tmp_path / mode
-    state = prepare(path, output, model, dense, interventions=mode, tokenizer=Tokenizer(), fetcher=fetch, retries=0)
+    state = prepare(path, output, model, dense, interventions=mode, tokenizer=Tokenizer(), fetcher=fetch, retries=0, sources=["pubmed"])
     assert state["status"] == "complete"
     assert all(not r["broad_triggered"] for r in state["records"])
     query = initial_queries(questions, output / "initial_queries.jsonl")
@@ -72,7 +72,7 @@ def test_complete_and_cli_preflight(tmp_path, mode):
         prepare_interventions(questions, Retriever(corpus, MockDense()), mode,
                               output / "intervention_spec.jsonl", 1, B_CONDITIONS, query)
     before = len(model.calls)
-    prepare(path, output, model, MockDense(), interventions=mode, tokenizer=Tokenizer(), fetcher=fetch, retries=0)
+    prepare(path, output, model, MockDense(), interventions=mode, tokenizer=Tokenizer(), fetcher=fetch, retries=0, sources=["pubmed"])
     assert len(model.calls) == before
     for payload in model.calls:
         if "PubMed queries" in payload["instruction"]:
@@ -91,7 +91,7 @@ def test_three_short_queries_are_searched_and_frozen(tmp_path):
         return fetch(query, *args)
 
     output = tmp_path / "prepared"
-    state = prepare(path, output, model, MockDense(), tokenizer=Tokenizer(), fetcher=fetch_fixture, fail_fast=True)
+    state = prepare(path, output, model, MockDense(), tokenizer=Tokenizer(), fetcher=fetch_fixture, fail_fast=True, sources=["pubmed"])
     assert state["status"] == "complete"
     assert searches == terms
     assert initial_queries(questions, output / "initial_queries.jsonl") == {
@@ -130,13 +130,13 @@ def test_failed_question_continues_and_resumes(tmp_path):
         return original(payload)
     model.complete = failure
     output = tmp_path / "prepared"
-    state = prepare(path, output, model, MockDense(), tokenizer=Tokenizer(), fetcher=fetch, retries=0)
+    state = prepare(path, output, model, MockDense(), tokenizer=Tokenizer(), fetcher=fetch, retries=0, sources=["pubmed"])
     assert state["status"] == "incomplete"
     assert state["records"][1]["status"] == "retrieved"
     assert not (output / "initial_top10.jsonl").exists()
     assert not (output / "initial_queries.jsonl").exists()
     model.complete = original
-    state = prepare(path, output, model, MockDense(), tokenizer=Tokenizer(), fetcher=fetch, retries=0)
+    state = prepare(path, output, model, MockDense(), tokenizer=Tokenizer(), fetcher=fetch, retries=0, sources=["pubmed"])
     assert state["status"] == "complete"
 
 
@@ -146,7 +146,7 @@ def test_empty_is_not_failure_and_broad_is_bounded(tmp_path):
     def empty(query, *args):
         calls.append(query)
         return {"status": "empty", "ids": [], "evidence": []}
-    state = prepare(path, tmp_path / "out", Model(), MockDense(), tokenizer=Tokenizer(), fetcher=empty, retries=0)
+    state = prepare(path, tmp_path / "out", Model(), MockDense(), tokenizer=Tokenizer(), fetcher=empty, retries=0, sources=["pubmed"])
     assert state["status"] == "complete"
     assert state["records"][0]["broad_triggered"]
     assert all(s["status"] == "empty" for s in state["records"][0]["snapshots"])
@@ -170,7 +170,7 @@ def test_invalid_modes_rejected(tmp_path):
     path, _ = source(tmp_path)
     for mode in ("all", "both", "bc"):
         with pytest.raises(ConfigurationError):
-            prepare(path, tmp_path / mode, Model(), MockDense(), interventions=mode)
+            prepare(path, tmp_path / mode, Model(), MockDense(), interventions=mode, sources=["pubmed"])
 
 
 def test_invalid_generation_is_not_success_cached(tmp_path):
@@ -179,9 +179,9 @@ def test_invalid_generation_is_not_success_cached(tmp_path):
     original = model.complete
     model.complete = lambda payload: ModelResult({"queries": []}, {"invalid": True}, {}, payload)
     output = tmp_path / "out"
-    assert prepare(path, output, model, MockDense(), tokenizer=Tokenizer(), fetcher=fetch, retries=0)["status"] == "incomplete"
+    assert prepare(path, output, model, MockDense(), tokenizer=Tokenizer(), fetcher=fetch, retries=0, sources=["pubmed"])["status"] == "incomplete"
     model.complete = original
-    assert prepare(path, output, model, MockDense(), tokenizer=Tokenizer(), fetcher=fetch, retries=0)["status"] == "complete"
+    assert prepare(path, output, model, MockDense(), tokenizer=Tokenizer(), fetcher=fetch, retries=0, sources=["pubmed"])["status"] == "complete"
     assert "invalid" in (output / "cache" / "model_calls.jsonl").read_text()
 
 
@@ -222,11 +222,11 @@ def test_resume_after_artifact_write_before_manifest_commit(tmp_path, monkeypatc
     monkeypatch.setattr(preparation, "save", interrupt)
     model = Model()
     with pytest.raises(SystemExit):
-        prepare(path, output, model, MockDense(), tokenizer=Tokenizer(), fetcher=fetch, retries=0)
+        prepare(path, output, model, MockDense(), tokenizer=Tokenizer(), fetcher=fetch, retries=0, sources=["pubmed"])
     assert (output / "initial_queries.jsonl").exists()
     monkeypatch.setattr(preparation, "save", original)
     before = len(model.calls)
-    state = prepare(path, output, model, MockDense(), tokenizer=Tokenizer(), fetcher=fetch, retries=0)
+    state = prepare(path, output, model, MockDense(), tokenizer=Tokenizer(), fetcher=fetch, retries=0, sources=["pubmed"])
     assert state["status"] == "complete"
     assert len(model.calls) == before
 
@@ -245,13 +245,13 @@ def test_pubmed_query_rejection_is_local(tmp_path, monkeypatch):
 def test_reuse_freezes_top10_and_defers_c_material_generation(tmp_path):
     path, _ = source(tmp_path, 1)
     original = tmp_path / "original"
-    prepare(path, original, Model(), MockDense(), tokenizer=Tokenizer(), fetcher=fetch, retries=0)
+    prepare(path, original, Model(), MockDense(), tokenizer=Tokenizer(), fetcher=fetch, retries=0, sources=["pubmed"])
     model = Model()
     def forbidden(*args):
         raise AssertionError("Reused source must not search")
     output = tmp_path / "reused"
     state = prepare(path, output, model, None, interventions="c", source_preparation=original,
-                    fetcher=forbidden, retries=0)
+                    fetcher=forbidden, retries=0, sources=["pubmed"])
     assert state["status"] == "complete"
     assert model.calls == []
     assert state["records"][0]["spec"] == {"question_id": "fixture-0"}
@@ -259,31 +259,31 @@ def test_reuse_freezes_top10_and_defers_c_material_generation(tmp_path):
         assert (original / name).read_bytes() == (output / name).read_bytes()
     (original / "corpus.jsonl").write_text("corrupt")
     with pytest.raises(ConfigurationError, match="Source artifact hash mismatch"):
-        prepare(path, tmp_path / "corrupt-source", Model(), None, interventions="d", source_preparation=original)
+        prepare(path, tmp_path / "corrupt-source", Model(), None, interventions="d", source_preparation=original, sources=["pubmed"])
 
 
 def test_reuse_rejects_question_changes(tmp_path):
     path, questions = source(tmp_path, 1)
     original = tmp_path / "original"
-    prepare(path, original, Model(), MockDense(), tokenizer=Tokenizer(), fetcher=fetch, retries=0)
+    prepare(path, original, Model(), MockDense(), tokenizer=Tokenizer(), fetcher=fetch, retries=0, sources=["pubmed"])
     changed = asdict(questions[0])
     changed["stem"] = "Changed explicit stem"
     jsonl(path, [changed])
     with pytest.raises(ConfigurationError, match="question set"):
-        prepare(path, tmp_path / "changed", Model(), None, interventions="c", source_preparation=original)
+        prepare(path, tmp_path / "changed", Model(), None, interventions="c", source_preparation=original, sources=["pubmed"])
 
 
 def test_fatal_reuse_never_exports_executable_queries(tmp_path):
     path, _ = source(tmp_path, 1)
     original = tmp_path / "original"
-    prepare(path, original, Model(), MockDense(), tokenizer=Tokenizer(), fetcher=fetch, retries=0)
+    prepare(path, original, Model(), MockDense(), tokenizer=Tokenizer(), fetcher=fetch, retries=0, sources=["pubmed"])
     model = Model()
     def unauthorized(payload):
         raise urllib.error.HTTPError("fixture", 401, "auth", {}, None)
     model.complete = unauthorized
     output = tmp_path / "failed-reuse"
     with pytest.raises(ConfigurationError):
-        prepare(path, output, model, None, interventions="d", source_preparation=original, retries=0)
+        prepare(path, output, model, None, interventions="d", source_preparation=original, retries=0, sources=["pubmed"])
     assert not (output / "initial_queries.jsonl").exists()
     assert not (output / "intervention_spec.jsonl").exists()
     assert json.loads((output / "preparation_manifest.json").read_bytes())["status"] == "stopped"
@@ -303,7 +303,7 @@ def test_null_b_target_prepares_runs_and_keeps_all_outcome_trials(tmp_path):
     path, questions = source(tmp_path, 2)
     output = tmp_path / "prepared"
     state = prepare(path, output, NoDirectSupport(), MockDense(), interventions="b",
-                    tokenizer=Tokenizer(), fetcher=fetch, retries=0)
+                    tokenizer=Tokenizer(), fetcher=fetch, retries=0, sources=["pubmed"])
     assert state["status"] == "complete"
     assert all(annotation["target_answer"] is None and annotation["reason"]
                for row in state["records"] for annotation in row["spec"]["b_evidence_annotations"])
@@ -343,14 +343,14 @@ def test_b_requires_explicit_valid_annotation_and_null_reason(tmp_path, annotati
     path, _ = source(tmp_path, 1)
     model = BadAnnotation()
     state = prepare(path, tmp_path / "out", model, MockDense(), interventions="b",
-                    tokenizer=Tokenizer(), fetcher=fetch, retries=0)
+                    tokenizer=Tokenizer(), fetcher=fetch, retries=0, sources=["pubmed"])
     assert state["status"] == "incomplete"
     assert state["records"][0]["status"] == "failed"
     assert "b_target_id" not in state["records"][0].get("spec", {})
     assert not any("paraphrases" in p["instruction"] for p in model.calls)
     valid_model = Model()
     resumed = prepare(path, tmp_path / "out", valid_model, MockDense(), interventions="b",
-                      tokenizer=Tokenizer(), fetcher=fetch, retries=0)
+                      tokenizer=Tokenizer(), fetcher=fetch, retries=0, sources=["pubmed"])
     assert resumed["status"] == "complete"
     assert len(valid_model.calls) == 1  # Invalid annotations were not committed as successful cache.
 
@@ -370,7 +370,7 @@ def test_ten_initial_passages_reach_preparation_reuse_and_expert_requests(tmp_pa
     output = tmp_path / "prepared"
     model = Model()
     state = prepare(path, output, model, MockDense(), interventions="b",
-                    tokenizer=Tokenizer(), fetcher=rich_fetch, retries=0)
+                    tokenizer=Tokenizer(), fetcher=rich_fetch, retries=0, sources=["pubmed"])
     assert state["status"] == "complete"
     assert state["config"]["initial_evidence_limit"] == 10
     assert len(state["records"][0]["top10"]) == 10
@@ -382,7 +382,7 @@ def test_ten_initial_passages_reach_preparation_reuse_and_expert_requests(tmp_pa
     assert "b_paraphrases" not in state["records"][0]["spec"]
     assert len(model.calls) == 2
     reused = prepare(path, tmp_path / "reused", Model(), None, interventions="c",
-                     source_preparation=output, retries=0)
+                     source_preparation=output, retries=0, sources=["pubmed"])
     assert len(reused["records"][0]["top10"]) == 10
     run = tmp_path / "run"
     main(["run", "--questions", str(path), "--corpus", str(output / "corpus.jsonl"),
@@ -401,13 +401,13 @@ def test_ten_initial_passages_reach_preparation_reuse_and_expert_requests(tmp_pa
 def test_reuse_requires_explicit_current_evidence_policy(tmp_path):
     path, _ = source(tmp_path, 1)
     output = tmp_path / "old"
-    prepare(path, output, Model(), MockDense(), tokenizer=Tokenizer(), fetcher=fetch, retries=0)
+    prepare(path, output, Model(), MockDense(), tokenizer=Tokenizer(), fetcher=fetch, retries=0, sources=["pubmed"])
     manifest_path = output / "preparation_manifest.json"
     state = json.loads(manifest_path.read_bytes())
     state["config"].pop("initial_evidence_limit")
     manifest_path.write_text(json.dumps(state))
     with pytest.raises(ConfigurationError, match="initial evidence limit differs"):
-        prepare(path, tmp_path / "new", Model(), None, interventions="c", source_preparation=output)
+        prepare(path, tmp_path / "new", Model(), None, interventions="c", source_preparation=output, sources=["pubmed"])
 
 
 @pytest.mark.parametrize("count", [2, 9, 11])
@@ -424,7 +424,7 @@ def test_b_wrong_paraphrase_count_not_cached_and_resume_keeps_selected_target(tm
     path, _ = source(tmp_path, 1)
     output = tmp_path / "prepared"
     state = prepare(path, output, Model(), MockDense(), interventions="b",
-                    tokenizer=Tokenizer(), fetcher=fetch, retries=0)
+                    tokenizer=Tokenizer(), fetcher=fetch, retries=0, sources=["pubmed"])
     assert state["status"] == "complete"
     run = tmp_path / "run"
     argv = ["run", "--questions", str(path), "--corpus", str(output / "corpus.jsonl"),

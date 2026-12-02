@@ -61,6 +61,33 @@ def verify_preparation(folder: Path):
         if vectors.name not in artifacts or digest(vectors.read_bytes()) != index["vectors_sha256"]:
             raise ConfigurationError("Index vector hash mismatch")
     frozen = read_json_records(folder / "initial_top10.jsonl")
+    source_metadata = None
+    if index.get("retrieval_policy") == "multisource-rrf-v1":
+        for name, field in (("initial_top10.jsonl", "frozen_top10_sha256"),
+                            ("source_metadata.jsonl", "source_metadata_sha256"),
+                            ("source_manifest.json", "source_manifest_sha256")):
+            if name not in artifacts or artifacts[name] != index.get(field):
+                raise ConfigurationError("Mixed-source snapshot hash mismatch: " + name)
+        source_config = config.get("evidence_sources")
+        source_manifest = json.loads((folder / "source_manifest.json").read_bytes())
+        if source_manifest.get("config") != source_config or index.get("evidence_sources") != source_config:
+            raise ConfigurationError("Frozen source configurations differ")
+        if set(source_manifest["indexes"]) != set(source_config["enabled"]) - {"pubmed"}:
+            raise ConfigurationError("Frozen source index list differs")
+        for name, snapshot in source_manifest["indexes"].items():
+            descriptor = source_config["indexes"][name]
+            if (snapshot.get("status") != "complete" or digest(snapshot) != descriptor["manifest_sha256"]
+                    or digest(snapshot["config"]) != descriptor["fingerprint"]):
+                raise ConfigurationError("Frozen source index manifest differs: " + name)
+        metadata_rows = read_json_records(folder / "source_metadata.jsonl")
+        if [r["chunk_id"] for r in metadata_rows] != [r["chunk_id"] for r in corpus]:
+            raise ConfigurationError("Frozen source metadata order differs from corpus")
+        source_metadata = {r["chunk_id"]: r for r in metadata_rows}
+        if any(r.get("source_type") not in source_config["enabled"] or
+               r.get("content_sha256") != by_id[r["chunk_id"]]["content_hash"] for r in metadata_rows):
+            raise ConfigurationError("Frozen source provenance differs from corpus")
+    elif set(config.get("evidence_sources", {}).get("enabled", ["pubmed"])) - {"pubmed"}:
+        raise ConfigurationError("Mixed-source preparation lacks its retrieval policy")
     if [r["question_id"] for r in frozen] != ids:
         raise ConfigurationError("Frozen evidence question order differs")
     lookup, counts = {}, []
@@ -70,6 +97,11 @@ def verify_preparation(folder: Path):
             raise ConfigurationError("Invalid frozen evidence count: " + q.question_id)
         if any(by_id.get(e["chunk_id"]) != e for e in evidence):
             raise ConfigurationError("Frozen evidence differs from corpus: " + q.question_id)
+        if source_metadata is not None:
+            from collections import Counter
+            counts_by_source = dict(Counter(source_metadata[e["chunk_id"]]["source_type"] for e in evidence))
+            if (row.get("trace") or {}).get("source_counts") != counts_by_source:
+                raise ConfigurationError("Frozen source counts differ: " + q.question_id)
         query = queries[q.question_id]
         if query in lookup and lookup[query][0] != evidence:
             raise ConfigurationError("Identical queries have different frozen evidence")

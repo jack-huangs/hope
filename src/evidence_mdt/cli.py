@@ -18,7 +18,7 @@ from .metrics import (b_target_probability_change, d_target_probability_change, 
                       paired_cluster_bootstrap, summarize, baseline_records, canonical_baselines)
 from .models import DEFAULT_MODEL_BACKEND, REMOTE_MODEL_BACKENDS, create_model
 from .query_manifest import initial_queries, validate_medcpt_query_lengths
-from .retrieval import INITIAL_EVIDENCE_LIMIT, MedCPTDense, MockDense, Retriever, load_corpus
+from .retrieval import INITIAL_EVIDENCE_LIMIT, MedCPTDense, MockDense, Retriever, FrozenInitialRetriever, load_corpus
 from .runner import GROUPS, Runner, append_jsonl
 from .schema import Budget
 
@@ -150,6 +150,12 @@ def run_command(args) -> None:
             if len(dense.vectors) != manifest.get("indexed_chunks", len(corpus)):
                 raise ValueError("Dense index vector count mismatch")
     retriever = Retriever(corpus, dense)
+    if args.index_manifest and manifest.get("retrieval_policy") == "multisource-rrf-v1":
+        name = manifest.get("frozen_top10", "")
+        if Path(name).name != name or not name:
+            raise ValueError("Invalid frozen evidence path in index manifest")
+        retriever = FrozenInitialRetriever(retriever, args.index_manifest.parent / name,
+                                           manifest.get("frozen_top10_sha256"))
     runner = Runner(model, retriever, args.output, Budget(args.max_calls, args.max_tokens))
     args.output.mkdir(parents=True, exist_ok=True)
     if args.b_extended and "b" not in enabled:

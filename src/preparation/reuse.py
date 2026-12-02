@@ -29,7 +29,8 @@ def reuse_frozen(source, output, questions, state, mode, seed, call_for, checkpo
         raise ConfigurationError("Source question set, order or content differs")
     if [r["question_id"] for r in parent["records"]] != [q.question_id for q in questions]:
         raise ConfigurationError("Source record order differs")
-    names = required | {name for name in ("abstracts.jsonl", "chunk_spans.json", "index_manifest.vectors.pt") if name in artifacts}
+    names = required | {name for name in ("abstracts.jsonl", "chunk_spans.json", "index_manifest.vectors.pt",
+                                         "source_metadata.jsonl", "source_manifest.json") if name in artifacts}
     # 可执行查询只在所有材料完成后导出，认证失败或中断也不能留下半成品入口。
     (output / "initial_queries.jsonl").unlink(missing_ok=True)
     for name in names - {"initial_queries.jsonl"}:

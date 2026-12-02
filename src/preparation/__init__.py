@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import asdict
+from contextlib import ExitStack
 import json
 import os
 from pathlib import Path
@@ -40,7 +41,8 @@ def load_questions(path):
 
 def prepare(questions_path: Path, output: Path, model, dense, *, interventions="none",
             seed=20261008, retries=2, timeout=60, max_records=8, fetcher=fetch_pubmed,
-            tokenizer=None, source_preparation: Path | None = None, fail_fast=False, recover_minor=False):
+            tokenizer=None, source_preparation: Path | None = None, fail_fast=False, recover_minor=False,
+            sources=None, source_indexes=None):
     if interventions not in {"none", "b", "c", "d"}:
         raise ConfigurationError("interventions must be none, b, c or d")
     if retries < 0 or timeout <= 0 or max_records < 1:
@@ -52,7 +54,11 @@ def prepare(questions_path: Path, output: Path, model, dense, *, interventions="
     if interventions != "none" and any(q.gold not in q.options for q in questions):
         raise ConfigurationError("Intervention preparation requires gold for every input question")
     # 代码和数据内容参与审计，文件修改时间与运行时间不参与。
-    code = {p.name: digest(p.read_bytes()) for p in Path(__file__).parent.glob("*.py")}
+    from .sources import source_configuration
+    source_config = source_configuration(sources, source_indexes, source_preparation)
+    local_sources = set(source_config["enabled"]) - {"pubmed"}
+    code = {p.relative_to(Path(__file__).parent).as_posix(): digest(p.read_bytes())
+            for p in Path(__file__).parent.rglob("*.py")}
     code.update({"models.py": digest(Path(__import__("evidence_mdt.models", fromlist=["x"]).__file__).read_bytes())})
     for module in ("retrieval", "schema", "data", "query_manifest", "interventions"):
         source = Path(__import__("evidence_mdt." + module, fromlist=["x"]).__file__)
@@ -62,7 +68,7 @@ def prepare(questions_path: Path, output: Path, model, dense, *, interventions="
               "dense": type(dense).__name__, "revisions": getattr(dense, "revisions", None),
               "interventions": interventions, "seed": seed,
               "max_records": max_records, "chunk_limit": 400,
-              "initial_evidence_limit": INITIAL_EVIDENCE_LIMIT}
+              "initial_evidence_limit": INITIAL_EVIDENCE_LIMIT, "evidence_sources": source_config}
     if interventions == "b":
         config["b_target_selection_policy"] = B_TARGET_SELECTION_POLICY
         config["b_conditions"] = list(B_CONDITIONS)
@@ -145,6 +151,7 @@ def prepare(questions_path: Path, output: Path, model, dense, *, interventions="
             checkpoint()
             documents = {}
             snapshots = []
+            source_metadata = {}
             def fetch(terms):
                 for term in terms:
                     result = Cache(cache.root, 0).get(f"search:{q.question_id}:{term}", {"query": term, "max_records": max_records},
@@ -152,15 +159,18 @@ def prepare(questions_path: Path, output: Path, model, dense, *, interventions="
                     snapshots.append({"query": term, "status": result["status"], "ids": result["ids"],
                                       "record_types": result.get("record_types", {}),
                                       "without_abstract": result.get("without_abstract", [])})
+                    source_metadata.update(result.get("metadata", {}))
                     for evidence in result["evidence"]:
                         old = documents.get(evidence["document_id"])
                         if old and old["content_hash"] != evidence["content_hash"]:
                             raise ValueError("Conflicting abstract content")
                         documents[evidence["document_id"]] = evidence
-                    row.update(snapshots=list(snapshots), abstracts=list(documents.values()))
+                    row.update(snapshots=list(snapshots), abstracts=list(documents.values()),
+                               source_metadata=dict(source_metadata))
                     checkpoint()
-            fetch(queries)
-            row["broad_triggered"] = len(documents) < 3
+            if "pubmed" in source_config["enabled"]:
+                fetch(queries)
+            row["broad_triggered"] = "pubmed" in source_config["enabled"] and len(documents) < 3
             if row["broad_triggered"]:
                 broad = validate_queries(call("broad", prompts.BROAD,
                     {"question": stem, "initial_queries": queries}).get("queries"))
@@ -193,7 +203,7 @@ def prepare(questions_path: Path, output: Path, model, dense, *, interventions="
         raise ConfigurationError("A tokenizer is required for physical chunking")
     children, spans, mapping = chunk_rows(list(parents.values()), tokenizer)
     evidence = [Evidence(**item) for item in children]
-    if not evidence and not isinstance(dense, MockDense):
+    if not evidence and not local_sources and not isinstance(dense, MockDense):
         state.update(status="incomplete", error="Empty live corpus; no executable index can be built")
         if fail_fast:
             state["status"] = "stopped"
@@ -227,28 +237,43 @@ def prepare(questions_path: Path, output: Path, model, dense, *, interventions="
         dense.torch.save(dense.vectors, vector_path)
         index.update(vectors=str(vector_path), vectors_sha256=digest(vector_path.read_bytes()))
     save(output / "index_manifest.json", index)
-    for q, row in zip(questions, state["records"]):
-        if row["status"] != "retrieved":
-            continue
-        try:
-            base = retriever.search(row["retrieval_query"], limit=INITIAL_EVIDENCE_LIMIT)
-            row.update(top10=[asdict(e) for e in base], retrieval_trace=dict(retriever.last_trace))
+    with ExitStack() as resources:
+        if local_sources:
+            from .sources.index import PersistentSourceIndex
+            from .sources.retrieval import MultiSourceRetriever
+            from .sources.freeze import pubmed_chunk_metadata, export_snapshot
+            base_metadata = pubmed_chunk_metadata(state["records"], children, spans)
+            local_indexes = {name: resources.enter_context(PersistentSourceIndex(info["path"], dense))
+                             for name, info in source_config["indexes"].items()}
+            retriever = MultiSourceRetriever(retriever if "pubmed" in source_config["enabled"] else None,
+                                            local_indexes, dense, pubmed_metadata=base_metadata)
+        for q, row in zip(questions, state["records"]):
+            if row["status"] != "retrieved":
+                continue
+            try:
+                base = retriever.search(row["retrieval_query"], limit=INITIAL_EVIDENCE_LIMIT)
+                row.update(top10=[asdict(e) for e in base], retrieval_trace=dict(retriever.last_trace))
+                checkpoint()
+                def save_spec(spec):
+                    row["spec"] = spec
+                    checkpoint()
+                row["spec"] = prepare_material(q, base, interventions, seed, call_for(q), row.get("spec"), save_spec,
+                                               recover_minor=recover_minor)
+                row["status"] = "ready"
+            except Exception as exc:
+                row.update(status="failed", error=str(exc), error_type=type(exc).__name__)
+                if fail_fast or fatal(exc):
+                    state.update(status="stopped", error=str(exc), failed_question_id=q.question_id)
+                    checkpoint()
+                    raise
             checkpoint()
-            def save_spec(spec):
-                row["spec"] = spec
-                checkpoint()
-            row["spec"] = prepare_material(q, base, interventions, seed, call_for(q), row.get("spec"), save_spec,
-                                           recover_minor=recover_minor)
-            row["status"] = "ready"
-        except Exception as exc:
-            row.update(status="failed", error=str(exc), error_type=type(exc).__name__)
-            if fail_fast or fatal(exc):
-                state.update(status="stopped", error=str(exc), failed_question_id=q.question_id)
-                checkpoint()
-                raise
-        checkpoint()
+        if local_sources:
+            export_snapshot(output, children, base_metadata, retriever, local_indexes, dense, index, source_config)
     jsonl(output / "initial_top10.jsonl", [{"question_id": r["question_id"], "evidence": r.get("top10", []),
          "trace": r.get("retrieval_trace"), "status": r["status"]} for r in state["records"]])
+    if local_sources:
+        index["frozen_top10_sha256"] = digest((output / "initial_top10.jsonl").read_bytes())
+        save(output / "index_manifest.json", index)
     state["status"] = "complete" if all(r["status"] == "ready" for r in state["records"]) else "incomplete"
     if state["status"] == "complete":
         jsonl(output / "initial_queries.jsonl", [{"question_id": q.question_id, "dataset": q.dataset,

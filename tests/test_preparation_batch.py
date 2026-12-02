@@ -68,7 +68,7 @@ def test_batch_20_questions_share_once_and_resume_without_calls(tmp_path):
         searches.append(args[0])
         return fetch(*args)
     options = dict(retries=0, tokenizer=Tokenizer(), fetcher=tracked)
-    result = prepare_batch(path, output, model, MockDense(), **options)
+    result = prepare_batch(path, output, model, MockDense(), **options, sources=["pubmed"])
     assert result["status"] == "complete"
     assert len(searches) == 40  # 两条初始查询/题，只准备一份共用检索材料。
     assert len(model.calls) == 60  # 20短查询 + 20B逐条标注 + 20D。
@@ -77,7 +77,7 @@ def test_batch_20_questions_share_once_and_resume_without_calls(tmp_path):
     for mode in ("b", "c", "d"):
         for name in ("corpus.jsonl", "initial_queries.jsonl", "initial_top10.jsonl"):
             assert (output / "shared" / name).read_bytes() == (output / mode / name).read_bytes()
-    prepare_batch(path, output, model, MockDense(), **options)
+    prepare_batch(path, output, model, MockDense(), **options, sources=["pubmed"])
     assert len(searches) == 40 and len(model.calls) == 60
     assert not list(output.rglob("*.py"))
     assert (output / "preparation_report.md").exists()
@@ -90,13 +90,13 @@ def test_batch_failed_b_does_not_block_cd_and_resumes_only_b(tmp_path):
     path, output = questions_file(tmp_path), tmp_path / "batch"
     model = Model(fail_b=True)
     options = dict(retries=0, tokenizer=Tokenizer(), fetcher=fetch)
-    result = prepare_batch(path, output, model, MockDense(), **options)
+    result = prepare_batch(path, output, model, MockDense(), **options, sources=["pubmed"])
     assert result["status"] == "incomplete"
     assert result["stages"]["c"]["status"] == result["stages"]["d"]["status"] == "complete"
     assert not (output / "b" / "intervention_spec.jsonl").exists()
     before = len(model.calls)
     model.fail_b = False
-    result = prepare_batch(path, output, model, MockDense(), **options)
+    result = prepare_batch(path, output, model, MockDense(), **options, sources=["pubmed"])
     assert result["status"] == "complete"
     assert len(model.calls) - before == 2
 
@@ -104,22 +104,22 @@ def test_batch_failed_b_does_not_block_cd_and_resumes_only_b(tmp_path):
 def test_batch_external_source_only_generates_materials(tmp_path):
     path = questions_file(tmp_path)
     source = tmp_path / "source"
-    prepare(path, source, Model(), MockDense(), tokenizer=Tokenizer(), fetcher=fetch, retries=0)
+    prepare(path, source, Model(), MockDense(), tokenizer=Tokenizer(), fetcher=fetch, retries=0, sources=["pubmed"])
     model = Model()
     def forbidden(*args):
         raise AssertionError("Must not fetch")
     result = prepare_batch(path, tmp_path / "batch", model, source_preparation=source,
-                           fetcher=forbidden, retries=0)
+                           fetcher=forbidden, retries=0, sources=["pubmed"])
     assert result["status"] == "complete" and len(model.calls) == 4
     assert "shared" not in result["saved_model_responses"]
     with pytest.raises(ConfigurationError, match="configuration changed"):
-        prepare_batch(path, tmp_path / "batch", model, modes=("b",), source_preparation=source)
+        prepare_batch(path, tmp_path / "batch", model, modes=("b",), source_preparation=source, sources=["pubmed"])
 
 
 def test_offline_audit_rejects_corruption_and_old_policy(tmp_path):
     path = questions_file(tmp_path)
     source = tmp_path / "source"
-    prepare(path, source, Model(), MockDense(), tokenizer=Tokenizer(), fetcher=fetch, retries=0)
+    prepare(path, source, Model(), MockDense(), tokenizer=Tokenizer(), fetcher=fetch, retries=0, sources=["pubmed"])
     assert verify_preparation(source)["status"] == "passed"
     manifest = source / "preparation_manifest.json"
     state = json.loads(manifest.read_bytes())
@@ -154,7 +154,7 @@ def test_selection_raw_exclusions_reproducible_and_no_overwrite(tmp_path):
 
 def test_verify_cli_does_not_need_api_or_write_inside_frozen_folder(tmp_path, monkeypatch):
     path, output = questions_file(tmp_path), tmp_path / "source"
-    prepare(path, output, Model(), MockDense(), tokenizer=Tokenizer(), fetcher=fetch, retries=0)
+    prepare(path, output, Model(), MockDense(), tokenizer=Tokenizer(), fetcher=fetch, retries=0, sources=["pubmed"])
     monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
     assert main(["verify", "--preparation", str(output), "--report", str(tmp_path / "audit.json")]) == 0
     with pytest.raises(SystemExit):
@@ -163,11 +163,11 @@ def test_verify_cli_does_not_need_api_or_write_inside_frozen_folder(tmp_path, mo
 
 def test_batch_changed_questions_rejected_before_new_calls(tmp_path):
     path, output, model = questions_file(tmp_path), tmp_path / "batch", Model()
-    prepare_batch(path, output, model, MockDense(), tokenizer=Tokenizer(), fetcher=fetch, retries=0)
+    prepare_batch(path, output, model, MockDense(), tokenizer=Tokenizer(), fetcher=fetch, retries=0, sources=["pubmed"])
     questions_file(tmp_path, 3)
     before = len(model.calls)
     with pytest.raises(ConfigurationError, match="configuration changed"):
-        prepare_batch(path, output, model, MockDense(), tokenizer=Tokenizer(), fetcher=fetch, retries=0)
+        prepare_batch(path, output, model, MockDense(), tokenizer=Tokenizer(), fetcher=fetch, retries=0, sources=["pubmed"])
     assert len(model.calls) == before
 
 
@@ -193,7 +193,7 @@ def test_batch_cli_dispatch_with_offline_dependencies(tmp_path, monkeypatch, mod
     monkeypatch.setattr(batch, "prepare_batch", offline_batch)
     assert main(["batch", "--questions", str(path), "--output", str(tmp_path / "batch"),
                  "--model", "deepseek", "--model-manifest", str(manifest), "--retries", "0",
-                 "--modes", *modes]) == 0
+                 "--modes", *modes, "--sources", "pubmed"]) == 0
     assert len(model.calls) == expected_calls
     assert model.max_tokens == limit
 
@@ -208,7 +208,7 @@ def test_batch_fatal_auth_error_stops_following_modes(tmp_path):
         return complete(payload)
     model.complete = fail
     with pytest.raises(ConfigurationError, match="authentication"):
-        prepare_batch(path, output, model, MockDense(), tokenizer=Tokenizer(), fetcher=fetch, retries=0)
+        prepare_batch(path, output, model, MockDense(), tokenizer=Tokenizer(), fetcher=fetch, retries=0, sources=["pubmed"])
     assert json.loads((output / "batch_manifest.json").read_bytes())["status"] == "stopped"
     assert not (output / "c").exists() and not (output / "d").exists()
 
@@ -217,7 +217,7 @@ def test_batch_fail_fast_stops_at_first_generation_error(tmp_path):
     model = Model(fail_b=True)
     path, output = questions_file(tmp_path, 2), tmp_path / "batch"
     with pytest.raises(TimeoutError, match="temporary B failure"):
-        prepare_batch(path, output, model, MockDense(), tokenizer=Tokenizer(), fetcher=fetch, fail_fast=True)
+        prepare_batch(path, output, model, MockDense(), tokenizer=Tokenizer(), fetcher=fetch, fail_fast=True, sources=["pubmed"])
     manifest = json.loads((output / "batch_manifest.json").read_bytes())
     assert manifest["status"] == "stopped" and manifest["failed_stage"] == "b"
     assert sum("annotations" in call["instruction"] for call in model.calls) == 1
@@ -226,7 +226,7 @@ def test_batch_fail_fast_stops_at_first_generation_error(tmp_path):
 
 def test_audit_checks_evidence_content_even_if_artifact_hash_updated(tmp_path):
     path, output = questions_file(tmp_path), tmp_path / "source"
-    prepare(path, output, Model(), MockDense(), tokenizer=Tokenizer(), fetcher=fetch, retries=0)
+    prepare(path, output, Model(), MockDense(), tokenizer=Tokenizer(), fetcher=fetch, retries=0, sources=["pubmed"])
     frozen = output / "initial_top10.jsonl"
     rows = [json.loads(line) for line in frozen.read_text().splitlines()]
     rows[0]["evidence"][0]["text"] = "Altered evidence text"
@@ -247,7 +247,7 @@ def test_audit_checks_evidence_content_even_if_artifact_hash_updated(tmp_path):
 def test_audit_checks_b_annotations_even_if_artifact_hash_updated(tmp_path, field, value, message):
     path, output = questions_file(tmp_path, 1), tmp_path / "prepared"
     prepare(path, output, Model(), MockDense(), interventions="b",
-            tokenizer=Tokenizer(), fetcher=fetch, retries=0)
+            tokenizer=Tokenizer(), fetcher=fetch, retries=0, sources=["pubmed"])
     specs_path = output / "intervention_spec.jsonl"
     specs = [json.loads(line) for line in specs_path.read_text().splitlines()]
     specs[0]["b_evidence_annotations"][0][field] = value
@@ -263,7 +263,7 @@ def test_audit_checks_b_annotations_even_if_artifact_hash_updated(tmp_path, fiel
 def test_audit_old_b_without_exposure_configuration_retains_legacy_three_presentations(tmp_path):
     path, output = questions_file(tmp_path, 1), tmp_path / "prepared"
     prepare(path, output, Model(), MockDense(), interventions="b",
-            tokenizer=Tokenizer(), fetcher=fetch, retries=0)
+            tokenizer=Tokenizer(), fetcher=fetch, retries=0, sources=["pubmed"])
     specs_path = output / "intervention_spec.jsonl"
     specs = [json.loads(line) for line in specs_path.read_text().splitlines()]
     manifest = output / "preparation_manifest.json"

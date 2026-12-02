@@ -21,7 +21,7 @@ def prepared(tmp_path, count=2, *, options=None, preparation_model=None):
     path, _ = source(tmp_path, count, options=options)
     folder = tmp_path / "prepared"
     assert prepare_batch(path, folder, preparation_model or Model(), MockDense(), modes=("b", "c"),
-                         tokenizer=Tokenizer(), fetcher=fetch, retries=0)["status"] == "complete"
+                         tokenizer=Tokenizer(), fetcher=fetch, retries=0, sources=["pubmed"])["status"] == "complete"
     return folder
 
 
@@ -143,8 +143,8 @@ def test_ten_question_bcd_cli_uses_frozen_material_and_one_base_per_question(tmp
     path, questions = source(tmp_path, 10)
     shared, prep, out = (tmp_path / name for name in ("shared", "prepared", "run"))
     options = dict(tokenizer=Tokenizer(), fetcher=fetch_ten_plus, retries=0)
-    assert prepare(path, shared, Model(), MockDense(), **options)["status"] == "complete"
-    assert prepare_batch(path, prep, Model(), source_preparation=shared, **options)["status"] == "complete"
+    assert prepare(path, shared, Model(), MockDense(), **options, sources=["pubmed"])["status"] == "complete"
+    assert prepare_batch(path, prep, Model(), source_preparation=shared, **options, sources=["pubmed"])["status"] == "complete"
     assert not (prep / "shared").exists()
 
     model = MockModel()

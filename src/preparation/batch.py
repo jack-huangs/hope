@@ -20,13 +20,16 @@ def prepare_batch(questions_path: Path, output: Path, model, dense=None, *,
     source = Path(source_preparation).resolve() if source_preparation else output / "shared"
     if source_preparation and (source == output or output in source.parents):
         raise ConfigurationError("External source must be outside the batch output")
-    code = {p.name: digest(p.read_bytes()) for p in Path(__file__).parent.glob("*.py")}
+    from .sources import source_configuration
+    source_config = source_configuration(kwargs.get("sources"), kwargs.get("source_indexes"), source_preparation)
+    code = {p.relative_to(Path(__file__).parent).as_posix(): digest(p.read_bytes())
+            for p in Path(__file__).parent.rglob("*.py")}
     config = {"questions": digest([asdict(q) for q in questions]), "modes": list(modes),
               "source": {"path": str(source),
                          "manifest_sha256": digest((source / "preparation_manifest.json").read_bytes())}
                         if source_preparation else None,
               "code": code, "seed": kwargs.get("seed", 20261008),
-              "max_records": kwargs.get("max_records", 8),
+              "max_records": kwargs.get("max_records", 8), "evidence_sources": source_config,
               "model": {k: getattr(model, k, None) for k in
                         ("name", "base_url", "max_tokens", "disable_thinking", "answer_temperature")}}
     if kwargs.get("recover_minor"):

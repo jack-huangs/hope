@@ -1,0 +1,7 @@
+{
+  "sources": ["pubmed", "textbooks", "statpearls"],
+  "source_indexes": {
+    "textbooks": "indexes/knowledge/textbooks",
+    "statpearls": "indexes/knowledge/statpearls"
+  }
+}

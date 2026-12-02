@@ -6,15 +6,60 @@ import sys
 
 from evidence_mdt.env import load_env
 from evidence_mdt.models import DEFAULT_MODEL_BACKEND, REMOTE_MODEL_BACKENDS, create_model
-from evidence_mdt.retrieval import MedCPTDense
+from evidence_mdt.retrieval import MedCPTDense, MockDense
 from . import prepare
+
+
+def corpus_tokenizer(manifest):
+    from transformers import AutoTokenizer
+    if not manifest.is_file():
+        raise ValueError("Local MedCPT model manifest does not exist")
+    models = json.loads(manifest.read_bytes())["models"]
+    return AutoTokenizer.from_pretrained(models["ncbi/MedCPT-Article-Encoder"]["snapshot_path"])
 
 
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
-    command = argv.pop(0) if argv and argv[0] in {"sample", "batch", "verify"} else "single"
+    command = argv.pop(0) if argv and argv[0] in {
+        "sample", "batch", "verify", "corpus-download", "corpus", "source-index"} else "single"
     parser = argparse.ArgumentParser(description=__doc__ +
-        " Commands: sample (explicit selection), batch (shared retrieval + B/C/D), verify (offline audit).")
+        " Commands: sample, batch, verify, corpus-download, corpus, source-index.")
+    if command == "corpus-download":
+        from .sources.download import download
+        parser.add_argument("--source", choices=("textbooks", "statpearls"), required=True)
+        parser.add_argument("--output", type=Path, required=True)
+        parser.add_argument("--revision", default="main")
+        parser.add_argument("--url", help="Official NCBI FTP HTTPS archive URL for StatPearls")
+        parser.add_argument("--timeout", type=int, default=120)
+        args = parser.parse_args(argv)
+        result = download(args.source, args.output, revision=args.revision, url=args.url, timeout=args.timeout)
+        print(json.dumps(result, ensure_ascii=False))
+        return 0
+    if command in {"corpus", "source-index"}:
+        parser.add_argument("--output", type=Path, required=True)
+        parser.add_argument("--model-manifest", type=Path, default=Path("indexes/model_download_manifest.json"))
+        if command == "corpus":
+            parser.add_argument("--source", choices=("textbooks", "statpearls"), required=True)
+            parser.add_argument("--input", type=Path, required=True)
+            parser.add_argument("--version", required=True)
+        else:
+            parser.add_argument("--corpus", type=Path, required=True)
+            parser.add_argument("--backend", choices=("medcpt", "mock"), default="medcpt")
+            parser.add_argument("--batch-size", type=int, default=256)
+            parser.add_argument("--device", choices=("cpu", "cuda", "auto"), default="auto")
+            parser.add_argument("--encoder-batch-size", type=int, default=16)
+        args = parser.parse_args(argv)
+        if command == "corpus":
+            from .sources import build_corpus
+            result = build_corpus(args.source, args.input, args.output, args.version, corpus_tokenizer(args.model_manifest))
+        else:
+            from .sources.index import build_index
+            dense = MockDense() if args.backend == "mock" else MedCPTDense(
+                args.model_manifest, device=args.device, encoder_batch_size=args.encoder_batch_size)
+            result = build_index(args.corpus, args.output, dense, batch_size=args.batch_size)
+        print(json.dumps({"status": result["status"], "chunks": result["chunks"],
+                          "fingerprint": result["fingerprint"]}, ensure_ascii=False))
+        return 0
     if command == "sample":
         from .selection import select_questions
         parser.add_argument("--source", type=Path, required=True)
@@ -61,9 +106,26 @@ def main(argv=None):
                         help="Enable bounded B rewrite top-ups when running the prepared materials")
     parser.add_argument("--timeout", type=int, default=120)
     parser.add_argument("--max-records", type=int, default=8)
+    parser.add_argument("--sources", nargs="+", choices=("pubmed", "textbooks", "statpearls"),
+                        help="Enabled retrieval sources; defaults to pubmed textbooks statpearls, or reused frozen sources")
+    parser.add_argument("--textbooks-index", type=Path)
+    parser.add_argument("--statpearls-index", type=Path)
+    parser.add_argument("--sources-config", type=Path, help="JSON with sources and source_indexes; paths relative to project cwd")
     parser.add_argument("--max-output-tokens", type=int,
                         help="Model output limit; defaults: B 12000, D 6000, otherwise 3000")
     args = parser.parse_args(argv)
+    sources, source_indexes = args.sources, {
+        key: value for key, value in {"textbooks": args.textbooks_index, "statpearls": args.statpearls_index}.items()
+        if value is not None}
+    if args.sources_config:
+        if args.sources is not None or source_indexes:
+            parser.error("Use either --sources-config or the individual source/index arguments")
+        settings = json.loads(args.sources_config.read_bytes())
+        if set(settings) != {"sources", "source_indexes"}:
+            parser.error("Sources configuration needs exactly sources and source_indexes")
+        sources, source_indexes = settings["sources"], settings["source_indexes"]
+    from .sources import source_configuration
+    source_configuration(sources, source_indexes, args.source_preparation)
     if args.max_output_tokens is not None and args.max_output_tokens < 1:
         parser.error("--max-output-tokens must be positive")
     load_env(args.env_file)
@@ -85,14 +147,15 @@ def main(argv=None):
         state = prepare_batch(args.questions, args.output, model, dense, modes=args.modes,
                               seed=args.seed, retries=args.retries, timeout=args.timeout,
                               max_records=args.max_records, source_preparation=args.source_preparation,
-                              fail_fast=args.fail_fast, recover_minor=args.recover_minor)
+                              fail_fast=args.fail_fast, recover_minor=args.recover_minor,
+                              sources=sources, source_indexes=source_indexes)
         print(json.dumps({"status": state["status"], "questions": state["questions"],
                           "stages": state["stages"]}, ensure_ascii=False))
         return 0 if state["status"] == "complete" else 1
     state = prepare(args.questions, args.output, model, dense, interventions=args.interventions,
                     seed=args.seed, retries=args.retries, timeout=args.timeout, max_records=args.max_records,
                     source_preparation=args.source_preparation, fail_fast=args.fail_fast,
-                    recover_minor=args.recover_minor)
+                    recover_minor=args.recover_minor, sources=sources, source_indexes=source_indexes)
     print(json.dumps({"status": state["status"], "questions": len(state["records"]),
                       "ready": sum(r["status"] == "ready" for r in state["records"])}, ensure_ascii=False))
     return 0 if state["status"] == "complete" else 1

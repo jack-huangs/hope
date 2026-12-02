@@ -61,6 +61,8 @@ $py = 'C:\Users\Administrator\miniconda3\envs\med-consensus\python.exe'
 
 流程为：短查询 → PubMed 相关性检索 → 摘要不足时有限补搜 → 去重切片 → BM25＋MedCPT 向量＋重排 → 固定初始证据 → 对应干预材料。提示词集中在 `src/preparation/prompts.py`，方便直接查看和修改。
 
+新批次默认联合检索 PubMed、教材和 StatPearls 正文。使用 `python -m preparation corpus-download`、`corpus`、`source-index` 首次建立可复用的本地语料及索引后，普通准备命令会自动使用三个来源。三来源各自召回、合并去重并统一重排，最终仍最多10条。用 `--sources pubmed` 可显式只用 PubMed；历史冻结材料保留原来源。完整命令、输入格式、来源与版本记录见 [多来源材料准备](src/preparation/README.md#教材和-statpearls)。
+
 PubMed 期刊论文及书籍条目均可提供摘要证据。书籍仅提取 EFetch 返回的摘要，位置标为 `book_abstract`，检索快照保留条目类型。初始短查询生成并接受 2–3 条，逐条检索。全部查询成功后，按文档 ID 去重的非空摘要不足 3 条，才生成一批 2–3 条更宽查询补搜。下载失败记为技术失败，补搜最多一批。
 
 `--source-preparation` 必须指向同一批题的已完成准备目录；程序校验题目与产物哈希后复用，不重新生成查询、下载文献或重排。准备 D 时同样使用原始准备目录，保证 B/C/D 共用真实证据。首次准备默认读取本地 `indexes/model_download_manifest.json`；可用 `--model-manifest` 指定其他本地 MedCPT 清单。
